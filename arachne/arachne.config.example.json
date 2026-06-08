@@ -1,0 +1,37 @@
+{
+  "//": "Drop this as `arachne.config.json` at your repo root. Every key is optional; omit one to keep Arachne's default. The values below ARE the defaults (GovParti-flavoured).",
+
+  "roots": ["workers", "server"],
+  "skipDirs": ["node_modules", ".git", "dist", "build", "coverage"],
+  "codeExt": [".ts", ".tsx", ".js", ".mjs", ".cjs", ".py"],
+
+  "schemaHint": "schema",
+
+  "//writePatterns": "Each pattern's LAST capture group is the table name. TS/JS files use these:",
+  "writePatterns": ["db\\s*\\.\\s*(insert|update|delete)\\s*\\(\\s*([A-Za-z_$][\\w$]*)"],
+  "readPatterns": ["\\.from\\s*\\(\\s*([A-Za-z_$][\\w$]*)"],
+
+  "//pyPatterns": "Python (.py) files use these instead — uppercase SQL only, so `from x import y` is never mistaken for a table:",
+  "pyWritePatterns": ["INSERT\\s+INTO\\s+([a-z_][a-z0-9_]*)", "\\bUPDATE\\s+([a-z_][a-z0-9_]*)"],
+  "pyReadPatterns": ["\\bFROM\\s+([a-z_][a-z0-9_]*)", "\\bJOIN\\s+([a-z_][a-z0-9_]*)"],
+
+  "severedAnchors": ["helium"],
+  "scheduleFile": "server/scheduler.ts",
+  "outDir": "docs/handover",
+
+  "//mermaidJs": "Optional local Mermaid UMD for --offline (else node_modules / tmp cache / CDN fetch):",
+  "mermaidJs": null,
+
+  "//buckets": "Path prefix -> logical group. agentSeg picks the path segment used as the agent name; agentPrefix/agentFixed override it.",
+  "buckets": [
+    { "match": "workers/agents/", "name": "agents", "agentSeg": 2 },
+    { "match": "workers/scrapers/", "name": "scrapers", "agentSeg": 2 },
+    { "match": "workers/crawlers/", "name": "crawlers", "agentSeg": 2 },
+    { "match": "workers/housekeeping/", "name": "housekeeping", "agentSeg": 2 },
+    { "match": "workers/verifiers/", "name": "verifiers", "agentSeg": 2, "agentPrefix": "verifiers/" },
+    { "match": "workers/_shared/", "name": "_shared", "agentFixed": "_shared" },
+    { "match": "server/", "name": "server(legacy)", "agentSeg": 1, "agentPrefix": "server/" }
+  ],
+
+  "annotateBuckets": ["agents", "scrapers", "crawlers", "housekeeping"]
+}

@@ -1,0 +1,5 @@
+node_modules/
+
+# Arachne on-demand & offline artifacts (regenerate any time)
+**/arachne-agent-*.html
+**/arachne-*.offline.html

@@ -1,6 +1,6 @@
 {
   "name": "arachne-web",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Weave a codebase into a web and flag the threads that look wrong. Zero-dependency static analysis, no LLM.",
   "type": "module",
   "bin": { "arachne": "./arachne.mjs" },

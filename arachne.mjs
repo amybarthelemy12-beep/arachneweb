@@ -40,8 +40,14 @@ const FOCUS = FLAGS.has("--focus");   // data-flow web shows only high-severity 
 // falls back to these (GovParti-flavoured) defaults. Note: writePattern must
 // capture the table name in its LAST group; readPattern in group 1.
 const DEFAULTS = {
+  // Roots are auto-detected when none of these exist (see ROOTS below), so the
+  // tool works on any repo with no config.
   roots: ["workers", "server"],
-  skipDirs: ["node_modules", ".git", "dist", "server_dist", "test-results", "coverage", ".expo", "build", "__snapshots__"],
+  skipDirs: [
+    "node_modules", ".git", "dist", "server_dist", "test-results", "coverage", ".expo", "build", "__snapshots__",
+    ".venv", "venv", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", "site-packages", ".tox",
+    "target", "vendor", "out", ".next", ".nuxt", ".svelte-kit", ".cache", ".idea", ".vscode",
+  ],
   codeExt: [".ts", ".tsx", ".js", ".mjs", ".cjs", ".py"],
   schemaHint: "schema",                                  // import path substring => named imports are tables
   // Patterns are language-specific (last capture group = table) so JS keywords
@@ -51,7 +57,7 @@ const DEFAULTS = {
   readPatterns: ["\\.from\\s*\\(\\s*([A-Za-z_$][\\w$]*)"],                                 // Drizzle .from(table)
   pyWritePatterns: ["INSERT\\s+INTO\\s+([a-z_][a-z0-9_]*)", "\\bUPDATE\\s+([a-z_][a-z0-9_]*)"], // uppercase SQL only
   pyReadPatterns: ["\\bFROM\\s+([a-z_][a-z0-9_]*)", "\\bJOIN\\s+([a-z_][a-z0-9_]*)"],           // uppercase SQL only
-  severedAnchors: ["helium"],                            // retired DBs/strands to flag
+  severedAnchors: [],                                    // retired DBs/strands to flag (opt-in, e.g. ["helium"])
   scheduleFile: "server/scheduler.ts",                   // optional cadence source ({ name, intervalMs })
   outDir: "docs/handover",                               // where the reports are written
   buckets: [
@@ -69,9 +75,24 @@ const CONFIG = (() => {
   try { return { ...DEFAULTS, ...JSON.parse(fs.readFileSync(path.join(ROOT, "arachne.config.json"), "utf8")) }; }
   catch { return DEFAULTS; }
 })();
-const ROOTS = CLI_ROOTS.length ? CLI_ROOTS : CONFIG.roots;
 const SKIP_DIRS = new Set(CONFIG.skipDirs);
 const CODE_EXT = new Set(CONFIG.codeExt);
+const ROOTS = (() => {
+  if (CLI_ROOTS.length) return CLI_ROOTS;                 // explicit positional roots win
+  const present = CONFIG.roots.filter((r) => { try { return fs.statSync(path.join(ROOT, r)).isDirectory(); } catch { return false; } });
+  if (present.length) return present;                     // configured roots that actually exist
+  // none exist here → auto-detect top-level source dirs so the tool works anywhere
+  let dirs = [];
+  try {
+    dirs = fs.readdirSync(ROOT, { withFileTypes: true })
+      .filter((e) => e.isDirectory() && !e.name.startsWith(".") && !SKIP_DIRS.has(e.name))
+      .map((e) => e.name);
+  } catch {}
+  const auto = dirs.length ? dirs : ["."];
+  if (MODE === "report")
+    console.error(`No ${CONFIG.roots.join("/")} dir here — auto-detected roots: ${auto.join(", ")}. Set "roots" in arachne.config.json to narrow.`);
+  return auto;
+})();
 
 // ───────────────────────────── file walk ─────────────────────────────
 function walk(dir, out = []) {
@@ -112,7 +133,7 @@ const reFnDecl = /export\s+(?:async\s+)?function\s+([A-Za-z_$][\w$]*)/g;
 const reFnConst = /export\s+const\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s*)?\(/g;
 const rePyDef = /def\s+([A-Za-z_]\w*)\s*\(/g;                       // Python functions
 const reCall = /([A-Za-z_$][\w$]*)\s*\(/g;
-const reHelium = new RegExp(CONFIG.severedAnchors.join("|"), "i");
+const reHelium = CONFIG.severedAnchors.length ? new RegExp(CONFIG.severedAnchors.join("|"), "i") : null;
 // canonical table identity: collapse case + underscores so camelCase (Drizzle)
 // and snake_case (SQL) names for the same physical table unify on one node.
 const canon = (s) => s.toLowerCase().replace(/_/g, "");
@@ -230,7 +251,7 @@ for (const abs of files) {
 
   for (const m of src.matchAll(reCall)) callSites.push({ name: m[1], agent });
 
-  if (reHelium.test(src))
+  if (reHelium && reHelium.test(src))
     heliumHits.push({
       rel, bucket,
       near: /(db|DATABASE_URL|insert|update|delete|pool)/.test(src),

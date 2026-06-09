@@ -44,16 +44,18 @@ One extraction, multiple projections (you don't re-parse to change lens):
 ## Run
 
 ```bash
-npm run arachne                 # scans workers/ and server/, writes the reports
-node scripts/arachne/arachne.mjs workers          # one root
-node scripts/arachne/arachne.mjs --focus          # data-flow web shows only high-severity strands
+npx arachne-web                 # scans your roots, writes the reports (no install)
+npx arachne-web workers         # one root
+npx arachne-web --focus         # data-flow web shows only high-severity strands
 ```
+
+From a clone of this repo you can also run `npm run arachne` or `node arachne.mjs`.
 
 `--focus` filters the *same live analysis* down to high-severity threads — it is
 not a saved snapshot, so it always reflects the current architecture.
 
 ```bash
-node scripts/arachne/arachne.mjs --agent=states   # ego-web for one agent
+npx arachne-web --agent=states   # ego-web for one agent
 ```
 
 `--agent=<name>` (or `npm run arachne:agent -- <name>`) prints and writes an HTML
@@ -121,16 +123,18 @@ file has an internal timer.
 
 ## Use it on any repo (standalone)
 
-Arachne is a self-contained, zero-dependency package (`scripts/arachne/`). To run
-it elsewhere, copy that folder (or publish it), then point it at your codebase by
-dropping an **`arachne.config.json`** at the repo root — see
+Arachne is a self-contained, zero-dependency package (one `arachne.mjs`). Point it
+at any codebase by dropping an **`arachne.config.json`** at the repo root — see
 [`arachne.config.example.json`](./arachne.config.example.json) for every knob
 (roots, bucket layout, ORM/SQL patterns, the retired-DB term, the cadence
 source). Anything you omit falls back to a default.
 
 ```bash
-npx arachne                     # once published, or `node arachne.mjs` from the folder
+npx arachne-web                 # run without installing
+npm i -g arachne-web            # or install once, then run `arachne-web` anywhere
 ```
+
+(`npm i arachne-web` only *installs* it; the command you then run is `arachne-web`.)
 
 ### Stamp table headers into the agent files
 

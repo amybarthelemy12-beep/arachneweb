@@ -13,7 +13,7 @@
  * report into docs/handover/.
  *
  * Usage:
- *   node scripts/arachne/arachne.mjs [root ...]       # default: workers server
+ *   npx arachne-web [root ...]            # roots default to config, else auto-detected
  */
 
 import fs from "node:fs";
@@ -70,6 +70,7 @@ const DEFAULTS = {
     { match: "server/", name: "server(legacy)", agentSeg: 1, agentPrefix: "server/" },
   ],
   annotateBuckets: ["agents", "scrapers", "crawlers", "housekeeping"],
+  manifestExclude: [],                                   // agents to drop from the per-agent manifest (exact match or path prefix)
 };
 const CONFIG = (() => {
   try { return { ...DEFAULTS, ...JSON.parse(fs.readFileSync(path.join(ROOT, "arachne.config.json"), "utf8")) }; }
@@ -251,11 +252,13 @@ for (const abs of files) {
 
   for (const m of src.matchAll(reCall)) callSites.push({ name: m[1], agent });
 
-  if (reHelium && reHelium.test(src))
-    heliumHits.push({
-      rel, bucket,
+  if (reHelium) {
+    const hit = src.match(reHelium);
+    if (hit) heliumHits.push({
+      rel, bucket, anchor: hit[0],
       near: /(db|DATABASE_URL|insert|update|delete|pool)/.test(src),
     });
+  }
 }
 
 // ───────────────────── pass 2: resolve reads + call edges ─────────────────────
@@ -303,7 +306,7 @@ for (const v of verifierWrites)
     detail: `verifier ${v.agent} writes a non-quarantine table (${v.rel})` });
 for (const h of heliumHits)
   anomalies.push({ sev: h.near ? "high" : "info", type: "SEVERED_ANCHOR", subject: h.rel,
-    detail: h.near ? "helium referenced in a db/connection context" : "lingering helium reference" });
+    detail: h.near ? `${h.anchor} referenced in a db/connection context` : `lingering ${h.anchor} reference` });
 for (const f of definedFns)
   if (f.stub)
     anomalies.push({ sev: "warn", type: "STUB_FUNCTION", subject: f.name,
@@ -412,7 +415,7 @@ const inventoryView = tbl([["Bucket", "Agents", "Count"], ["---", "---", "---"],
 
 const md = `# Arachne — architecture web report
 
-> Generated ${stamp} by \`scripts/arachne/arachne.mjs\` (deterministic, no LLM).
+> Generated ${stamp} by \`arachne-web\` (deterministic, no LLM).
 > Roots: ${ROOTS.map((r) => "\`" + r + "\`").join(", ")}.
 > _Arachne weaves the codebase into a web and lights up the threads that do not look as they should._
 
@@ -429,8 +432,8 @@ const md = `# Arachne — architecture web report
 ${anomalyView}
 
 **Legend** — 🔴 high · 🟠 warning · ⚪ info. Types: **MULTI_BUCKET_WRITER** (table
-written across bucket lines), **SEVERED_ANCHOR** (strand to a retired DB, e.g.
-heliumdb), **VERIFIER_WRITE** (audit-only agent mutating data), **MULTI_WRITER**
+written across bucket lines), **SEVERED_ANCHOR** (strand to a retired DB/strand
+named in \`severedAnchors\`), **VERIFIER_WRITE** (audit-only agent mutating data), **MULTI_WRITER**
 (no single owner), **ORPHANED_TABLE** (written, never read), **STARVED_TABLE**
 (read, never written), **STUB_FUNCTION** (gutted body).
 
@@ -464,7 +467,7 @@ ${candidates.length
 </details>
 
 ---
-_To regenerate: \`node scripts/arachne/arachne.mjs\`._
+_To regenerate: \`npx arachne-web\`._
 `;
 
 // ───────────── per-agent table manifest (the header block, generated) ─────────────
@@ -498,7 +501,7 @@ const manifestDoc = `# Arachne — per-agent table manifests
 > block here, the code moved and the header is stale.
 
 ${[...agentManifest.entries()]
-  .filter(([a]) => !a.startsWith("server/") && a !== "_shared")
+  .filter(([a]) => !CONFIG.manifestExclude.some((x) => a === x || a.startsWith(x)))
   .sort((a, b) => (b[1].writes.size + b[1].reads.size) - (a[1].writes.size + a[1].reads.size))
   .map(([a, m]) => `### \`${a}\`\n\n\`\`\`ts\n${manifestHeader(a, m)}\n\`\`\``)
   .join("\n\n")}
@@ -576,7 +579,7 @@ const html = `<!doctype html><html lang="en"><head><meta charset="utf-8">
 <section><h2>Web 2 — call graph (who talks to whom)</h2>
   <p class="legend">arrow weight = number of cross-agent calls</p>
   <div class="web"><pre class="mermaid">${web2}</pre></div></section>
-<p class="sub">Full report &amp; lifecycle/cadence table: <code>docs/handover/arachne-web.md</code>.
+<p class="sub">Full report &amp; lifecycle/cadence table: <code>${CONFIG.outDir}/arachne-web.md</code>.
   Right-click a diagram → “Save image as…” to export SVG for slides.</p>
 ${mermaidScript('{ startOnLoad: true, securityLevel: "loose", maxEdges: 2000, theme: "default" }')}
 </body></html>`;
@@ -818,18 +821,15 @@ if (MODE !== "report" && !AGENT_TARGET) {
   }
   function withHeader(src, blk, cp) {
     const lines = src.split("\n");
-    const s = lines.findIndex((l) => l.startsWith(markStart(cp)));
-    if (s !== -1) {                                  // replace existing block in place
+    const s = lines.findIndex((l) => l.startsWith(markStart(cp)));   // remove old block, wherever it sits
+    if (s !== -1) {
       let e = s;
       while (e < lines.length && !lines[e].startsWith(markEnd(cp))) e++;
-      lines.splice(s, e - s + 1, ...blk.split("\n"));
-      return lines.join("\n");
+      lines.splice(s, (e - s) + 1);
     }
-    if (lines[0] && lines[0].startsWith("#!")) {     // keep a shebang first
-      lines.splice(1, 0, ...blk.split("\n"));
-      return lines.join("\n");
-    }
-    return blk + "\n" + src;
+    const at = lines[0] && lines[0].startsWith("#!") ? 1 : 0;        // re-insert below a shebang, always
+    lines.splice(at, 0, ...blk.split("\n"));
+    return lines.join("\n");
   }
 
   let changed = 0, drifted = [];

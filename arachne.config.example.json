@@ -33,5 +33,8 @@
     { "match": "server/", "name": "server(legacy)", "agentSeg": 1, "agentPrefix": "server/" }
   ],
 
-  "annotateBuckets": ["agents", "scrapers", "crawlers", "housekeeping"]
+  "annotateBuckets": ["agents", "scrapers", "crawlers", "housekeeping"],
+
+  "//manifestExclude": "Agents to drop from the per-agent manifest, by exact name or path prefix. Default is [] (manifest is complete). GovParti hides legacy server/ tables and _shared:",
+  "manifestExclude": ["server/", "_shared"]
 }

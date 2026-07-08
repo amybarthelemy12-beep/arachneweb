@@ -1,18 +1,34 @@
 {
   "name": "arachne-web",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "description": "Weave a codebase into a web and flag the threads that look wrong. Zero-dependency static analysis, no LLM.",
   "type": "module",
-  "bin": { "arachne": "arachne.mjs", "arachne-web": "arachne.mjs" },
-  "files": ["arachne.mjs", "README.md", "arachne.config.example.json"],
-  "engines": { "node": ">=18" },
+  "bin": {
+    "arachne": "arachne.mjs",
+    "arachne-web": "arachne.mjs"
+  },
+  "files": [
+    "arachne.mjs",
+    "README.md",
+    "arachne.config.example.json"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
   "scripts": {
     "arachne": "node arachne.mjs",
     "check": "node arachne.mjs --check",
     "agent": "node arachne.mjs --agent",
     "offline": "node arachne.mjs --offline"
   },
-  "keywords": ["architecture", "static-analysis", "dependency-graph", "drizzle", "anomaly-detection", "no-llm"],
+  "keywords": [
+    "architecture",
+    "static-analysis",
+    "dependency-graph",
+    "drizzle",
+    "anomaly-detection",
+    "no-llm"
+  ],
   "license": "MIT",
   "private": false
 }

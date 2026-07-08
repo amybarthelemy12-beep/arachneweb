@@ -159,30 +159,85 @@ function captureBody(src, fromIdx) {
   return open === -1 ? "" : src.slice(open, open + 220);
 }
 
-// ───────────────────── cadence registry (from scheduler) ─────────────────────
+// ───────────────────── schedule registry (from scheduler) ─────────────────────
+// One parse of the scheduler file yields BOTH the cadence registry (name →
+// interval) and the raw schedule entries used later for scheduler-granular
+// resolution: each entry keeps the identifiers and inline imports found in its
+// window so pass 3 can join it to the FILE that implements it, not just the
+// folder. The scheduler is name-granular (cdcCancer, cdcSvi, …) while the
+// folder web is agent-granular (cdc) — this is what bridges the two.
 function humanMs(ms) {
   const m = ms / 60000, h = m / 60, d = h / 24;
   if (d >= 1) return `${+d.toFixed(d < 10 ? 1 : 0)}d`;
   if (h >= 1) return `${+h.toFixed(1)}h`;
   return `${Math.round(m)}min`;
 }
-function parseCadences() {
-  const reg = new Map();   // normalized name -> { name, ms, human }
+// identifiers in a schedule entry that are never its handler
+const SCHED_IDENT_STOP = new Set([
+  "name", "key", "intervalMs", "cadence", "true", "false", "null", "undefined",
+  "async", "await", "return", "function", "const", "let", "var", "new", "if", "else",
+  "import", "require", "run", "fn", "handler", "job", "task", "exec", "callback",
+  "enabled", "disabled", "description", "retries", "priority", "timeoutMs", "then", "catch",
+  "console", "log", "String", "Number", "Boolean", "Date", "Math", "JSON", "Promise",
+  "Array", "Object", "setTimeout", "setInterval", "parseInt", "parseFloat",
+]);
+function parseScheduleEntries() {
   const file = path.join(ROOT, CONFIG.scheduleFile);
-  let src; try { src = fs.readFileSync(file, "utf8"); } catch { return reg; }
-  // { name: "x", intervalMs: 6 * 60 * 60 * 1000, ... }
-  for (const m of src.matchAll(/name:\s*["']([^"']+)["'][^}]*?intervalMs:\s*([0-9*\s]+?)\s*,/g)) {
-    const name = m[1];
-    let ms = 0;
-    try { ms = Function(`"use strict";return (${m[2]})`)(); } catch { ms = 0; }
-    if (ms > 0) reg.set(norm(name), { name, ms, human: humanMs(ms) });
+  let src; try { src = fs.readFileSync(file, "utf8"); } catch { return { entries: [], importMap: new Map() }; }
+  // numeric consts (const HOUR = 60 * 60 * 1000) so `intervalMs: 6 * HOUR` evaluates
+  const consts = new Map();
+  for (const m of src.matchAll(/\bconst\s+([A-Za-z_$][\w$]*)\s*=\s*([0-9][\d_*+\-\s()]*)[;\n]/g)) {
+    try { consts.set(m[1], Function(`"use strict";return (${m[2]})`)()); } catch {}
   }
-  // CONDITIONAL_AGENTS: { name|key: "x", ... cadence: "30d" }
-  for (const m of src.matchAll(/["'](?:name|key)["']?\s*:\s*["']([^"']+)["'][^}]*?cadence:\s*["']([^"']+)["']/g))
-    if (!reg.has(norm(m[1]))) reg.set(norm(m[1]), { name: m[1], ms: 0, human: m[2] });
-  return reg;
+  // static imports: local identifier -> module spec (the strongest handler signal)
+  const importMap = new Map();
+  for (const m of src.matchAll(/import\s*(?:type\s+)?(?:([A-Za-z_$][\w$]*)\s*,?\s*)?(?:\{([^}]*)\})?\s*from\s*["']([^"']+)["']/g)) {
+    if (m[1]) importMap.set(m[1], m[3]);
+    if (m[2]) for (const part of m[2].split(",")) {
+      const id = part.trim().split(/\s+as\s+/).pop();
+      if (id) importMap.set(id.trim(), m[3]);
+    }
+  }
+  // each `name:`/`key:` opens an entry window that runs to the next one; a
+  // window only counts as a schedule entry if it carries intervalMs or cadence
+  const marks = [...src.matchAll(/(?<![\w$])["']?(?:name|key)["']?\s*:\s*["']([^"']+)["']/g)];
+  const entries = [], seenNames = new Set();
+  for (let i = 0; i < marks.length; i++) {
+    const m = marks[i];
+    const end = i + 1 < marks.length ? marks[i + 1].index : src.length;
+    const win = src.slice(m.index, Math.min(end, m.index + 1600));
+    const iv = win.match(/intervalMs\s*:\s*([^,\n}]+)/);
+    const cad = win.match(/cadence\s*:\s*["']([^"']+)["']/);
+    if (!iv && !cad) continue;                       // a `name:` that isn't a schedule entry
+    if (seenNames.has(m[1])) continue;               // first entry per name wins
+    seenNames.add(m[1]);
+    let ms = 0;
+    if (iv) {
+      const expr = iv[1].replace(/[A-Za-z_$][\w$]*/g, (id) => consts.has(id) ? String(consts.get(id)) : id);
+      try { ms = Function(`"use strict";return (${expr})`)(); } catch { ms = 0; }
+      if (!Number.isFinite(ms) || ms < 0) ms = 0;
+    }
+    // handler-position identifiers (`run: runCdcCancer`) are strong; anything
+    // merely called in the window is weak (accepted only into agent buckets)
+    const strongIds = [...win.matchAll(/\b(?:run|fn|handler|job|task|exec|callback)\s*:\s*(?:async\s+)?(?:\(\s*\)\s*=>\s*)?([A-Za-z_$][\w$]*)/g)]
+      .map((x) => x[1]).filter((s) => !SCHED_IDENT_STOP.has(s));
+    const calledIds = [...win.matchAll(/([A-Za-z_$][\w$]*)\s*\(/g)]
+      .map((x) => x[1]).filter((s) => !SCHED_IDENT_STOP.has(s));
+    const idents = [], seenIds = new Set();
+    for (const [list, strong] of [[strongIds, true], [calledIds, false]])
+      for (const id of list) if (!seenIds.has(id)) { seenIds.add(id); idents.push({ id, strong }); }
+    const inlineImports = [...win.matchAll(/(?:import|require)\s*\(\s*["']([^"']+)["']\s*\)/g)].map((x) => x[1]);
+    entries.push({ name: m[1], ms, human: ms > 0 ? humanMs(ms) : (cad ? cad[1] : null), idents, inlineImports });
+  }
+  return { entries, importMap };
 }
-const cadenceReg = parseCadences();
+const SCHED = parseScheduleEntries();
+const cadenceReg = new Map();   // normalized name -> { name, ms, human }
+for (const e of SCHED.entries) {
+  if (!e.ms && !e.human) continue;                   // interval didn't evaluate and no cadence string
+  const k = norm(e.name), cur = cadenceReg.get(k);
+  if (!cur || (e.ms && (!cur.ms || e.ms < cur.ms))) cadenceReg.set(k, { name: e.name, ms: e.ms, human: e.human });
+}
 // best-effort fuzzy join: agent folder name -> fastest matching scheduler cadence
 function cadenceForAgent(agent) {
   const a = norm(agent.replace(/^server\//, "").replace(/^verifiers\//, ""));
@@ -198,8 +253,12 @@ function cadenceForAgent(agent) {
 
 // ───────────────────────────── pass 1: collect ─────────────────────────────
 const tableWrites = new Map();   // table -> Map(agent -> {bucket, files:Set})
+const fileWrites = new Map();    // rel -> Set(table)              (file granularity, for pass 3)
+const fileReadToks = new Map();  // rel -> Set(token)              (filtered against schema in pass 3)
+const fileImports = new Map();   // rel -> Set(module spec)        (to follow an entry file's local imports)
 const definedFns = [];           // {name, rel, bucket, agent, stub}
 const fnOwner = new Map();        // fn name -> agent (first definer wins)
+const fnFile = new Map();         // fn name -> rel   (first definer wins)
 const readSites = [];            // {token, agent}      (resolved in pass 2)
 const callSites = [];            // {name, agent}       (resolved in pass 2)
 const heliumHits = [];
@@ -209,6 +268,8 @@ const bucketInventory = new Map();
 const agentFiles = new Map();    // agent -> count
 
 const files = ROOTS.flatMap((r) => walk(path.join(ROOT, r)));
+const fileRels = files.map((abs) => path.relative(ROOT, abs).split(path.sep).join("/"));
+const fileRelSet = new Set(fileRels);
 
 for (const abs of files) {
   const rel = path.relative(ROOT, abs).split(path.sep).join("/");
@@ -236,17 +297,31 @@ for (const abs of files) {
     const byAgent = tableWrites.get(key);
     if (!byAgent.has(agent)) byAgent.set(agent, { bucket, files: new Set() });
     byAgent.get(agent).files.add(rel);
+    if (!fileWrites.has(rel)) fileWrites.set(rel, new Set());
+    fileWrites.get(rel).add(key);
     if (bucket === "verifiers" && !/quarantine|flag/i.test(raw))
       verifierWrites.push({ agent, table: raw, rel });
   }
 
-  for (const re of rPats) for (const m of src.matchAll(re)) readSites.push({ token: canon(m[m.length - 1]), agent });
+  for (const re of rPats) for (const m of src.matchAll(re)) {
+    const token = canon(m[m.length - 1]);
+    readSites.push({ token, agent });
+    if (!fileReadToks.has(rel)) fileReadToks.set(rel, new Set());
+    fileReadToks.get(rel).add(token);
+  }
+
+  if (!isPy)
+    for (const m of src.matchAll(/(?:\bfrom\s*|\bimport\s*\(\s*|\brequire\s*\(\s*)["']([^"']+)["']/g)) {
+      if (!fileImports.has(rel)) fileImports.set(rel, new Set());
+      fileImports.get(rel).add(m[1]);
+    }
 
   for (const re of [reFnDecl, reFnConst, rePyDef]) {
     for (const m of src.matchAll(re)) {
       const stub = STUB_HINTS.some((h) => h.test(captureBody(src, m.index)));
       definedFns.push({ name: m[1], rel, bucket, agent, stub });
       if (!fnOwner.has(m[1])) fnOwner.set(m[1], agent);
+      if (!fnFile.has(m[1])) fnFile.set(m[1], rel);
     }
   }
 
@@ -277,6 +352,140 @@ for (const { name, agent } of callSites) {
   const key = `${agent} ${owner}`;
   callEdges.set(key, (callEdges.get(key) || 0) + 1);
 }
+
+// per-agent manifest: agent -> {writes, reads} (also feeds pass 3's folder fallback)
+const agentManifest = new Map();
+function touch(agent) {
+  if (!agentManifest.has(agent)) agentManifest.set(agent, { writes: new Set(), reads: new Set() });
+  return agentManifest.get(agent);
+}
+for (const [table, byAgent] of tableWrites) for (const a of byAgent.keys()) touch(a).writes.add(table);
+for (const [table, agents] of tableReads) for (const a of agents) touch(a).reads.add(table);
+
+// ───────────── pass 3: scheduler-granular web (entry → file → tables) ─────────────
+// The agent web above is FOLDER-granular — many-to-one against the scheduler:
+// one folder (cdc) can carry many scheduled tasks (cdcCancer, cdcSvi, …), each
+// writing different tables, and a task that writes nothing silently inherits
+// its folder's writes. This pass re-keys the web by SCHEDULER ENTRY: each
+// entry is resolved to the file that implements it, and its writes/reads come
+// from that file plus its same-agent import closure only — so at file
+// granularity, "writes: —" genuinely means the task writes nothing.
+const ANNOTATE = new Set(CONFIG.annotateBuckets);
+const EXT_TRY = [...CODE_EXT];
+function resolveModule(fromRel, spec) {
+  let base;
+  if (spec.startsWith(".")) base = path.posix.normalize(path.posix.join(path.posix.dirname(fromRel), spec));
+  else if (spec.startsWith("@/") || spec.startsWith("~/")) base = spec.slice(2);
+  else base = spec;                                  // maybe a root-relative alias
+  for (const p of [base, ...EXT_TRY.map((e) => base + e), ...EXT_TRY.map((e) => base + "/index" + e)])
+    if (fileRelSet.has(p)) return p;
+  return null;
+}
+// filename index: norm(folder + file stem) → files, so cdcCancer ⇒ cdc/cancer.ts
+const fileKeyIndex = new Map();
+{
+  const idx = (k, rel) => {
+    if (!k) return;
+    if (!fileKeyIndex.has(k)) fileKeyIndex.set(k, new Set());
+    fileKeyIndex.get(k).add(rel);
+  };
+  for (const rel of fileRels) {
+    if (!ANNOTATE.has(bucketOf(rel))) continue;
+    const stem = path.basename(rel).replace(/\.[^.]+$/, "");
+    idx(norm(agentOf(rel) + (stem === "index" ? "" : stem)), rel);
+    if (stem !== "index") idx(norm(stem), rel);
+  }
+}
+// entry file(s) + everything they import WITHIN the same agent folder — deep
+// enough to catch delegated writes, narrow enough not to re-inflate to folder
+function agentClosure(entryFiles) {
+  const seen = new Set(entryFiles), queue = [...entryFiles];
+  const own = new Set(entryFiles.map(agentOf));
+  while (queue.length) {
+    const cur = queue.shift();
+    for (const spec of fileImports.get(cur) || []) {
+      const dep = resolveModule(cur, spec);
+      if (!dep || seen.has(dep) || !own.has(agentOf(dep))) continue;
+      seen.add(dep); queue.push(dep);
+    }
+  }
+  const writes = new Set(), reads = new Set();
+  for (const f of seen) {
+    for (const t of fileWrites.get(f) || []) writes.add(t);
+    for (const t of fileReadToks.get(f) || []) if (schemaTables.has(t)) reads.add(t);
+  }
+  return { files: [...seen], writes, reads };
+}
+
+const schedManifest = [];        // {name, cadence, ms, agent, entryFiles, files, writes, reads, resolution}
+{
+  const schedRel = CONFIG.scheduleFile.split(path.sep).join("/");
+  for (const e of SCHED.entries) {
+    let files = [], resolution = "unresolved";
+    // 1. dynamic import inside the entry itself
+    for (const spec of e.inlineImports) {
+      const f = resolveModule(schedRel, spec);
+      if (f && !files.includes(f)) files.push(f);
+    }
+    if (files.length) resolution = "import";
+    // 2. an identifier in the entry that the scheduler statically imports
+    if (!files.length) for (const x of e.idents) {
+      const spec = SCHED.importMap.get(x.id);
+      if (!spec) continue;
+      const f = resolveModule(schedRel, spec);
+      if (f && (x.strong || ANNOTATE.has(bucketOf(f)))) { files = [f]; resolution = "import"; break; }
+    }
+    // 3. an identifier (or the entry name itself) that is a defined function
+    if (!files.length) {
+      const cands = [...e.idents.filter((x) => x.strong).map((x) => x.id), e.name,
+                     ...e.idents.filter((x) => !x.strong).map((x) => x.id)];
+      for (const id of cands) {
+        const f = fnFile.get(id);
+        if (!f) continue;
+        const strong = e.idents.some((x) => x.id === id && x.strong);
+        if (strong || ANNOTATE.has(bucketOf(f))) { files = [f]; resolution = "function"; break; }
+      }
+    }
+    // 4. folder+filename fuzzy match (cdcCancer ⇒ workers/agents/cdc/cancer.ts)
+    if (!files.length) {
+      const hit = fileKeyIndex.get(norm(e.name));
+      if (hit && hit.size === 1) { files = [...hit]; resolution = "name"; }
+      else if (hit && hit.size > 1) { files = [...hit]; resolution = "ambiguous"; }
+    }
+    let agent = null, writes = [], reads = [], closure = [];
+    const entryFiles = [...files];
+    if (files.length && resolution !== "ambiguous") {
+      agent = agentOf(files[0]);
+      const c = agentClosure(files);
+      closure = c.files;
+      writes = [...c.writes].map(disp).sort();
+      reads = [...c.reads].map(disp).sort();
+    } else if (resolution === "ambiguous") {
+      // several files match the name — list candidates, claim no tables
+      const agents = new Set(files.map(agentOf));
+      if (agents.size === 1) agent = [...agents][0];
+    } else {
+      // 5. last resort: the old folder-level fuzzy join, clearly marked as
+      // over-approximate (writes/reads are the whole folder's union)
+      const nk = norm(e.name);
+      let best = null, bestLen = -1;
+      for (const a of agentFiles.keys()) {
+        const ak = norm(String(a).replace(/^server\//, "").replace(/^verifiers\//, ""));
+        if (!ak) continue;
+        if ((ak === nk || nk.startsWith(ak) || ak.startsWith(nk)) && ak.length > bestLen) { best = a; bestLen = ak.length; }
+      }
+      if (best) {
+        agent = best; resolution = "folder";
+        const m = agentManifest.get(best);
+        if (m) { writes = [...m.writes].map(disp).sort(); reads = [...m.reads].map(disp).sort(); }
+      }
+    }
+    schedManifest.push({ name: e.name, cadence: e.human, ms: e.ms, agent, entryFiles, files: closure, writes, reads, resolution });
+  }
+  schedManifest.sort((a, b) => a.name.localeCompare(b.name));
+}
+const schedResolution = {};
+for (const s of schedManifest) schedResolution[s.resolution] = (schedResolution[s.resolution] || 0) + 1;
 
 // ───────────────────────────── anomalies ─────────────────────────────
 const anomalies = [];
@@ -335,6 +544,8 @@ const counts = {
   high: anomalies.filter((a) => a.sev === "high").length,
   candidates: candidates.length,
   scheduled: cadenceReg.size,
+  schedules: schedManifest.length,
+  schedFileGranular: (schedResolution.import || 0) + (schedResolution.function || 0) + (schedResolution.name || 0),
 };
 const tbl = (rows) => rows.map((r) => "| " + r.join(" | ") + " |").join("\n");
 const sevIcon = { high: "🔴", warn: "🟠", info: "⚪" };
@@ -420,6 +631,7 @@ const md = `# Arachne — architecture web report
 > _Arachne weaves the codebase into a web and lights up the threads that do not look as they should._
 
 > 🔎 **Interactive explorer:** open [\`arachne-explorer.html\`](./arachne-explorer.html) — filter the agent/table list and click any node to see its tables, functions, and weighted call neighbours, one legible ego-web at a time. (The static webs below are best for an overview / GitHub.)
+${counts.schedules ? `> ⏱ **Scheduler-granular manifests:** [\`arachne-schedules.md\`](./arachne-schedules.md) — one row per scheduler entry (finer than the folder-level agents here); ${counts.schedFileGranular}/${counts.schedules} entries resolved to file granularity. Join against anything keyed by scheduler name.` : ""}
 
 ## At a glance
 
@@ -471,17 +683,10 @@ _To regenerate: \`npx arachne-web\`._
 `;
 
 // ───────────── per-agent table manifest (the header block, generated) ─────────────
-// Inverts the table graph to agent -> {writes, reads, cadence}. This is the
-// "which tables does this agent touch" header you'd otherwise write by hand —
-// derived deterministically, so it can't drift from the code.
-const agentManifest = new Map();
-function touch(agent) {
-  if (!agentManifest.has(agent)) agentManifest.set(agent, { writes: new Set(), reads: new Set() });
-  return agentManifest.get(agent);
-}
-for (const [table, byAgent] of tableWrites) for (const a of byAgent.keys()) touch(a).writes.add(table);
-for (const [table, agents] of tableReads) for (const a of agents) touch(a).reads.add(table);
-
+// agentManifest (built in pass 3's prelude) inverts the table graph to
+// agent -> {writes, reads, cadence}: the "which tables does this agent touch"
+// header you'd otherwise write by hand — derived deterministically, so it
+// can't drift from the code.
 function manifestHeader(agent, m) {
   const cad = cadenceForAgent(agent);
   const w = [...m.writes].map(disp).sort(), r = [...m.reads].map(disp).sort();
@@ -505,6 +710,42 @@ ${[...agentManifest.entries()]
   .sort((a, b) => (b[1].writes.size + b[1].reads.size) - (a[1].writes.size + a[1].reads.size))
   .map(([a, m]) => `### \`${a}\`\n\n\`\`\`ts\n${manifestHeader(a, m)}\n\`\`\``)
   .join("\n\n")}
+`;
+
+// ───────────── scheduler-granular manifest doc (join key: scheduler name) ─────────────
+const schedRow = (s) => [
+  "`" + s.name + "`",
+  s.cadence || "—",
+  s.agent ? "`" + s.agent + "`" : "—",
+  s.entryFiles.length ? s.entryFiles.map((f) => "`" + f + "`").join("<br>") : "—",
+  s.writes.length ? s.writes.map((t) => "`" + t + "`").join(", ") : "—",
+  s.reads.length ? s.reads.map((t) => "`" + t + "`").join(", ") : "—",
+  s.resolution === "folder" || s.resolution === "ambiguous" ? "⚠ " + s.resolution : s.resolution,
+];
+const schedDoc = `# Arachne — scheduler-granular manifests
+
+> Generated ${stamp}. One row per **scheduler entry** in \`${CONFIG.scheduleFile}\`,
+> not per folder: a folder-agent like \`cdc\` may carry many scheduled tasks
+> (cdcCancer, cdcSvi, …) writing different tables. **This is the view to join
+> against anything keyed by scheduler name** (smoke tests, dashboards, runbooks).
+>
+> **Resolution** says how the entry was tied to code — \`import\` (the scheduler
+> imports the handler; strongest) · \`function\` (the handler function's defining
+> file) · \`name\` (folder+filename matches the entry name) · \`⚠ folder\`
+> (folder-level fallback: writes/reads are the whole folder's union,
+> over-approximate) · \`⚠ ambiguous\` (several files match — candidates listed,
+> no tables claimed) · \`unresolved\` (no join found).
+>
+> At \`import\`/\`function\`/\`name\` granularity the tables come from the entry
+> file **plus its same-folder import closure**, so **"writes: —" is
+> meaningful**: the task genuinely performs no table writes (e.g. a pure
+> monitor) — it does not inherit its folder's writes.
+
+**${counts.schedules} entries** — ${Object.entries(schedResolution).map(([k, v]) => `${k}: ${v}`).join(" · ") || "none"}.
+
+| Schedule | Cadence | Agent (folder) | Entry file | Writes | Reads | Resolution |
+|---|---|---|---|---|---|---|
+${schedManifest.map((s) => "| " + schedRow(s).join(" | ") + " |").join("\n")}
 `;
 
 const outDir = path.join(ROOT, CONFIG.outDir);
@@ -589,7 +830,7 @@ ${mermaidScript('{ startOnLoad: true, securityLevel: "loose", maxEdges: 2000, th
 // navigate node-by-node and only ever render one legible neighbourhood.
 const agentBucket = {};
 for (const [b, set] of bucketInventory) for (const a of set) agentBucket[a] = b;
-const EX = { stamp, counts, agents: {}, tables: {} };
+const EX = { stamp, counts, agents: {}, tables: {}, schedules: {} };
 const ea = (a) => (EX.agents[a] ||= { bucket: agentBucket[a] || "other", cadence: (cadenceForAgent(a) || {}).human || null, writes: [], reads: [], out: [], in: [], fns: [] });
 for (const [t, byA] of tableWrites) for (const a of byA.keys()) ea(a).writes.push(disp(t));
 for (const [t, rs] of tableReads) for (const a of rs) ea(a).reads.push(disp(t));
@@ -600,6 +841,10 @@ for (const [k, w] of callEdges) { const [from, to] = k.split(" "); ea(from).out.
   for (const a in EX.agents) EX.agents[a].fns = [...(seen[a] || [])].sort();
 }
 for (const a in EX.agents) { EX.agents[a].out.sort((x, y) => y[1] - x[1]); EX.agents[a].in.sort((x, y) => y[1] - x[1]); }
+for (const s of schedManifest) {
+  EX.schedules[s.name] = { cadence: s.cadence, agent: s.agent, files: s.entryFiles, resolution: s.resolution, writes: s.writes, reads: s.reads };
+  if (s.agent) { const a = ea(s.agent); (a.sch = a.sch || []).push(s.name); }
+}
 for (const t of allTables) {
   const writers = tableWrites.get(t) ? [...tableWrites.get(t).keys()] : [];
   const readers = tableReads.get(t) ? [...tableReads.get(t)] : [];
@@ -619,7 +864,7 @@ const explorerHtml = `<!doctype html><meta charset="utf-8"><title>Arachne explor
  #lists{overflow:auto;flex:1}
  .grp{padding:5px 10px;font-weight:700;background:#f1f1f4;position:sticky;top:0}
  .item{padding:4px 12px;cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
- .item:hover{background:#eef}.item.tbl{color:#a00}
+ .item:hover{background:#eef}.item.tbl{color:#a00}.item.sch{color:#7040a0}
  #main{flex:1;overflow:auto;padding:18px 26px}
  .pill{display:inline-block;background:#eef;border-radius:11px;padding:1px 9px;margin:2px;font-size:12px}
  .w{color:#c00}.r{color:#06c}
@@ -636,10 +881,12 @@ ${mmExplorerOpen}
 const D = ${JSON.stringify(EX)};
 const lists=document.getElementById("lists"), main=document.getElementById("main"), q=document.getElementById("q");
 const id=s=>s.replace(/\\W/g,"_"), esc=s=>s.replace(/"/g,"&quot;");
-const AN=Object.keys(D.agents).sort(), TN=Object.keys(D.tables).sort();
+const AN=Object.keys(D.agents).sort(), TN=Object.keys(D.tables).sort(), SN=Object.keys(D.schedules).sort();
 function renderLists(f){
   f=(f||"").toLowerCase(); let h="<div class=grp>Agents ("+AN.length+")</div>";
   for(const a of AN) if(!f||a.toLowerCase().includes(f)) h+="<div class=item data-t=agent data-n=\\""+esc(a)+"\\">"+a+"</div>";
+  if(SN.length){h+="<div class=grp>⏱ Schedules ("+SN.length+")</div>";
+  for(const s of SN) if(!f||s.toLowerCase().includes(f)) h+="<div class='item sch' data-t=schedule data-n=\\""+esc(s)+"\\">"+s+"</div>";}
   h+="<div class=grp>Tables ("+TN.length+")</div>";
   for(const t of TN) if(!f||t.toLowerCase().includes(f)) h+="<div class='item tbl' data-t=table data-n=\\""+esc(t)+"\\">"+t+"</div>";
   lists.innerHTML=h;
@@ -658,6 +905,14 @@ function agentEgo(n){const a=D.agents[n],L=["graph LR","AGENT[\\""+n+"\\"]:::c"]
   if(ri.length)L.push("linkStyle "+ri.join(",")+" stroke:#1577d6,stroke-width:1.5px,stroke-dasharray:5 4;");
   if(ci.length)L.push("linkStyle "+ci.join(",")+" stroke:#2a7a2a,stroke-width:1.5px;");
   return L.join("\\n");}
+function schedEgo(n){const s=D.schedules[n],L=["graph LR","S([\\"⏱ "+n+"\\"]):::c"],wi=[],ri=[];let e=0;
+  s.writes.forEach(t=>{L.push("S-->tb_"+id(t)+"[\\""+t+"\\"]:::t");wi.push(e++);});
+  s.reads.forEach(t=>{L.push("tb_"+id(t)+"[\\""+t+"\\"]:::t-.->S");ri.push(e++);});
+  if(s.agent)L.push("ag_"+id(s.agent)+"[\\""+s.agent+"\\"]:::a---S");
+  L.push("classDef c fill:#efe0ff,stroke:#7040a0,stroke-width:3px,color:#2d1050;","classDef t fill:#ffd6d6,stroke:#c00,color:#7a0000;","classDef a fill:#e7efff,stroke:#5577aa,color:#0b2a4a;");
+  if(wi.length)L.push("linkStyle "+wi.join(",")+" stroke:#dd1133,stroke-width:2px;");
+  if(ri.length)L.push("linkStyle "+ri.join(",")+" stroke:#1577d6,stroke-width:1.5px,stroke-dasharray:5 4;");
+  return L.join("\\n");}
 function tableEgo(n){const t=D.tables[n],L=["graph LR","T([\\""+n+"\\"]):::c"],wi=[],ri=[];let e=0;
   t.writers.forEach(a=>{L.push("aw_"+id(a)+"[\\""+a+"\\"]:::a-->T");wi.push(e++);});
   t.readers.forEach(a=>{L.push("T-.->ar_"+id(a)+"[\\""+a+"\\"]:::a");ri.push(e++);});
@@ -667,8 +922,17 @@ function tableEgo(n){const t=D.tables[n],L=["graph LR","T([\\""+n+"\\"]):::c"],w
   return L.join("\\n");}
 async function draw(code){const el=document.getElementById("dia");try{const{svg}=await mermaid.render("m"+Math.random().toString(36).slice(2),code);el.innerHTML=svg;}catch(err){el.textContent=err.message;}}
 function select(type,name){
-  if(type==="agent"){const a=D.agents[name];if(!a)return;
+  if(type==="schedule"){const s=D.schedules[name];if(!s)return;
+    let h="<h2>⏱ "+name+" <small style='opacity:.6'>"+(s.cadence||"—")+" · resolution: "+s.resolution+"</small></h2>";
+    h+="<p><b>agent (folder):</b> "+(s.agent?chip(s.agent,"agent"):"—")+" &nbsp; <b>file:</b> "+(s.files.length?s.files.map(f=>"<code>"+f+"</code>").join(", "):"—")+"</p>";
+    if(s.resolution==="folder")h+="<p style='color:#a66000'>⚠ folder-level fallback — the tables below are the whole folder's union (over-approximate).</p>";
+    if(s.resolution==="ambiguous")h+="<p style='color:#a66000'>⚠ several files match this name — no tables claimed; candidate files listed above.</p>";
+    h+="<p><b class=w>writes ("+s.writes.length+"):</b> "+(s.writes.map(t=>chip(t,"table")).join("")||"— <small>(at file granularity this task writes nothing)</small>")+"</p>";
+    h+="<p><b class=r>reads ("+s.reads.length+"):</b> "+(s.reads.map(t=>chip(t,"table")).join("")||"—")+"</p>";
+    h+="<div class=diagram id=dia>…</div>";main.innerHTML=h;draw(schedEgo(name));
+  }else if(type==="agent"){const a=D.agents[name];if(!a)return;
     let h="<h2>"+name+" <small style='opacity:.6'>"+a.bucket+(a.cadence?" · "+a.cadence:"")+"</small></h2>";
+    h+="<p><b>⏱ schedules ("+((a.sch||[]).length)+"):</b> "+((a.sch||[]).map(s=>chip(s,"schedule")).join("")||"—")+"</p>";
     h+="<p><b class=w>writes ("+a.writes.length+"):</b> "+(a.writes.map(t=>chip(t,"table")).join("")||"—")+"</p>";
     h+="<p><b class=r>reads ("+a.reads.length+"):</b> "+(a.reads.map(t=>chip(t,"table")).join("")||"—")+"</p>";
     h+="<p><b>calls out:</b> "+(a.out.map(o=>chip(o[0],"agent")+"<small>("+o[1]+")</small>").join(" ")||"—")+"</p>";
@@ -684,7 +948,9 @@ function select(type,name){
 }
 function showGloss(){main.innerHTML=
  "<h2>📖 Glossary</h2><dl class=gloss>"+
- "<dt>Agent</dt><dd>A unit of code grouped from a folder of files (e.g. <b>states</b>, <b>server/routes</b>). Many files fold into one agent.</dd>"+
+ "<dt>Agent</dt><dd>A unit of code grouped from a folder of files (e.g. <b>states</b>, <b>server/routes</b>). Many files fold into one agent — so one agent may carry several <b>schedules</b>.</dd>"+
+ "<dt>⏱ Schedule</dt><dd>One entry in the scheduler file, keyed by its <b>scheduler name</b> (e.g. cdcCancer) — finer than an agent: the entry is resolved to the file that implements it, and its tables come from that file plus its same-folder imports only. At this granularity <b>writes (0)</b> really means the task writes nothing (e.g. a pure monitor) — it does not inherit its folder's writes.</dd>"+
+ "<dt>resolution</dt><dd>How a schedule was tied to code: <b>import</b> (the scheduler imports the handler — strongest) · <b>function</b> (the handler function's defining file) · <b>name</b> (folder+filename matches the entry name) · <b>⚠ folder</b> (folder-level fallback; tables are the folder's union, over-approximate) · <b>⚠ ambiguous</b> (several files match; no tables claimed) · <b>unresolved</b> (no join found).</dd>"+
  "<dt>Table</dt><dd>A database table, detected from Drizzle calls (TS/JS) or raw SQL (Python).</dd>"+
  "<dt><span class=sw style='border-color:#dd1133'></span>writes / Writer</dt><dd>The agent <b>produces</b> the data — runs INSERT / UPDATE / DELETE on the table.</dd>"+
  "<dt><span class=sw style='border-color:#1577d6;border-top-style:dashed'></span>reads / Reader</dt><dd>The agent <b>consumes</b> the data — SELECTs FROM the table.</dd>"+
@@ -710,19 +976,28 @@ if (offlineBuild) {
   console.log(`Offline:  ${path.join(CONFIG.outDir, "arachne-explorer.offline.html")}  ← self-contained, no network (git-ignored)`);
 } else if (writeReports) {
   fs.writeFileSync(path.join(outDir, "arachne-tables.md"), manifestDoc);
+  fs.writeFileSync(path.join(outDir, "arachne-schedules.md"), schedDoc);
   fs.writeFileSync(path.join(outDir, "arachne-web.md"), md);
   fs.writeFileSync(path.join(outDir, "arachne-web.html"), html);
   fs.writeFileSync(path.join(outDir, "arachne-explorer.html"), explorerHtml);
+  const agentsJson = {};
+  for (const [a, m] of agentManifest) agentsJson[a] = {
+    bucket: agentBucket[a] || "other",
+    cadence: (cadenceForAgent(a) || {}).human || null,
+    writes: [...m.writes].map(disp).sort(),
+    reads: [...m.reads].map(disp).sort(),
+  };
   fs.writeFileSync(path.join(outDir, "arachne-web.json"),
-    JSON.stringify({ stamp, roots: ROOTS, counts, anomalies, candidates }, null, 2));
+    JSON.stringify({ stamp, roots: ROOTS, counts, anomalies, candidates,
+      agents: agentsJson, schedules: schedManifest }, null, 2));
 
   // Sweep stale Arachne artifacts (old per-agent ego-webs, leftover offline
   // builds, renamed outputs) so the folder never accumulates cruft. Only touches
   // files in outDir whose name starts with "arachne-"; --keep disables it.
   if (!FLAGS.has("--keep")) {
     const current = new Set([
-      "arachne-tables.md", "arachne-web.md", "arachne-web.html",
-      "arachne-explorer.html", "arachne-web.json",
+      "arachne-tables.md", "arachne-schedules.md", "arachne-web.md",
+      "arachne-web.html", "arachne-explorer.html", "arachne-web.json",
     ]);
     let cleaned = 0;
     for (const f of fs.readdirSync(outDir))
@@ -733,6 +1008,8 @@ if (offlineBuild) {
 
 console.log(`Arachne wove ${counts.files} files → ${counts.agents} agents, ${counts.tables} tables, ${counts.functions} functions.`);
 console.log(`Cadences from scheduler: ${counts.scheduled}. Cross-agent call edges: ${callEdges.size}.`);
+if (counts.schedules)
+  console.log(`Schedules: ${counts.schedules} entries, ${counts.schedFileGranular} file-granular (${Object.entries(schedResolution).map(([k, v]) => `${k} ${v}`).join(", ")}).`);
 console.log(`Found ${counts.anomalies} anomalies (${counts.high} high) + ${counts.candidates} low-confidence candidates.`);
 if (writeReports && !offlineBuild) {
   console.log(`Report:   ${path.join(CONFIG.outDir, "arachne-web.md")}`);

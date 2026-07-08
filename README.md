@@ -20,8 +20,10 @@ JavaScript (one zero-dependency `.mjs`) — nothing to compile or install.
    SQL (`INSERT INTO`, `UPDATE`, `FROM`, `JOIN`). camelCase and snake_case names
    for the same physical table are canonicalised onto one node.
 3. Extracts the **call web** — which agent's functions talk to which other agent.
-4. Reads **cadence** from `server/scheduler.ts` (`intervalMs` / `CONDITIONAL_AGENTS`)
-   and joins it to the tables each agent writes → table freshness.
+4. Reads the **scheduler** (`server/scheduler.ts`: `intervalMs` / `CONDITIONAL_AGENTS`)
+   twice over: cadence joins to the tables each agent writes → table freshness,
+   and every scheduler **entry** is resolved to the file that implements it →
+   a scheduler-name-granular manifest (see below).
 5. Reads the web's **geometry** and flags strands that do not look right.
 6. Weaves reports into `docs/handover/`.
 
@@ -35,11 +37,16 @@ One extraction, multiple projections (you don't re-parse to change lens):
 
 ## Outputs
 
-- `docs/handover/arachne-web.md` (+ `.json`) — the full report, all webs.
+- `docs/handover/arachne-web.md` (+ `.json`) — the full report, all webs. The
+  `.json` also carries machine-readable `agents` and `schedules` manifests for
+  joining against other tooling.
 - `docs/handover/arachne-tables.md` — a generated **table manifest** per agent:
   the `writes: / reads: / cadence:` header block you'd otherwise maintain by
   hand, derived from code so it cannot drift. Paste it atop an agent's entry
   file (a future `--write` mode can apply them in place).
+- `docs/handover/arachne-schedules.md` — a **scheduler-granular manifest**: one
+  row per scheduler entry, resolved to the file that implements it (see
+  "Scheduler-granular manifests" below).
 
 ## Run
 
@@ -119,7 +126,38 @@ Cadence comes **only from the scheduler file** (`scheduleFile`, default
 `cadence:` entry and fuzzy-joins it to an agent by folder name. It does **not**
 read a schedule out of the agent's own source. So "cadence: —" means *not
 registered in the scheduler* (a candidate orphan-from-scheduling), even if the
-file has an internal timer.
+file has an internal timer. Interval expressions may use numeric consts
+declared in the scheduler itself (`const HOUR = 60 * 60 * 1000` →
+`intervalMs: 6 * HOUR`).
+
+### Scheduler-granular manifests (joining by scheduler name)
+
+The agent web is **folder**-granular — one `cdc` folder may carry many
+scheduled tasks (`cdcCancer`, `cdcSvi`, …) writing different tables, so a
+folder-level manifest can't say which task writes which table, and a task that
+writes nothing silently inherits its folder's writes. Anything keyed by
+**scheduler name** (smoke tests, dashboards, runbooks) therefore can't be
+joined to the folder view.
+
+`docs/handover/arachne-schedules.md` (and the `schedules` array in
+`arachne-web.json`, and the **⏱ Schedules** list in the explorer) fixes this:
+every scheduler entry is resolved to the **file** that implements it, trying
+in order —
+
+1. **import** — a dynamic `import("…")` in the entry, or a handler identifier
+   the scheduler statically imports (strongest);
+2. **function** — the file where the handler function is defined;
+3. **name** — folder + filename matches the entry name
+   (`cdcCancer` ⇒ `cdc/cancer.ts`);
+4. **⚠ folder** — the old folder-level fuzzy join, kept as a clearly-marked
+   fallback (writes/reads are the whole folder's union, over-approximate);
+5. **⚠ ambiguous / unresolved** — several files match (candidates listed, no
+   tables claimed) or no join found.
+
+At file granularity the entry's writes/reads come from its file **plus its
+same-folder import closure** (delegated writes are caught; `_shared` and other
+folders are not pulled in), so **"writes: —" is meaningful**: the task — e.g. a
+pure monitor — genuinely performs no table writes.
 
 ## Use it on any repo (standalone)
 

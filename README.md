@@ -1,5 +1,14 @@
 # Arachne
 
+> **Interactive architecture intelligence for data systems.** Map agents,
+> tables, reads, writes, schedules, and architectural risks in a deterministic,
+> searchable report.
+
+Arachne is an **interactive architecture explorer**. Its static-analysis engine
+turns source code into a navigable architecture map, a health report, and a
+versioned stream of structural changes that can be reviewed by people or gated
+in CI.
+
 > _Named for the Lydian weaver who out-wove Athena and was turned into a spider
 > to weave forever._
 
@@ -11,7 +20,7 @@ across every strand — you can read its whole shape from any point.
 
 ## What it does
 
-Deterministic static analysis (no LLM, no API key, runs in CI). It is plain
+Arachne's engine is deterministic static analysis (no LLM, no API key, runs in CI). It is plain
 JavaScript (one zero-dependency `.mjs`) — nothing to compile or install.
 
 1. Walks the chosen roots and reads every TS/JS **and Python** file.
@@ -35,6 +44,14 @@ One extraction, multiple projections (you don't re-parse to change lens):
 
 ## Outputs
 
+- `docs/handover/arachne-explorer.html` - the primary interface: searchable
+  agents and tables, clickable relationships, ego graphs, glossary, architecture
+  history, change filters, and per-node first-seen/last-changed context.
+- `docs/handover/arachne-web.html` - the architecture health report, static
+  webs, exact run history, metric sparklines, and the latest structural changes.
+- `docs/handover/arachne-history/*.json` - versioned, machine-readable
+  architecture snapshots. `arachne-web.json` is always the latest snapshot.
+
 - `docs/handover/arachne-web.md` (+ `.json`) — the full report, all webs.
 - `docs/handover/arachne-tables.md` — a generated **table manifest** per agent:
   the `writes: / reads: / cadence:` header block you'd otherwise maintain by
@@ -47,6 +64,9 @@ One extraction, multiple projections (you don't re-parse to change lens):
 npx arachne-web                 # scans your roots, writes the reports (no install)
 npx arachne-web workers         # one root
 npx arachne-web --focus         # data-flow web shows only high-severity strands
+npx arachne-web snapshot --output .arachne/baseline.json
+npx arachne-web diff before.json after.json
+npx arachne-web --ci --baseline .arachne/baseline.json
 ```
 
 From a clone of this repo you can also run `npm run arachne` or `node arachne.mjs`.
@@ -83,6 +103,55 @@ Each report-mode run **sweeps stale Arachne artifacts** from `outDir` (old
 per-agent ego-webs, leftover offline builds, renamed outputs) so the folder
 never accumulates cruft. It only ever touches files named `arachne-*`; pass
 **`--keep`** to preserve them.
+
+### Architecture history, diffs, and CI
+
+Every normal report run stores a versioned JSON snapshot in `historyDir`
+(default `docs/handover/arachne-history`). A snapshot contains the schema
+version, capture time, commit and branch when Git is available, an analysis
+hash, summary counts, agents, tables, table states, anomalies, functions, and
+read/write/static-call-site edges. Pass `--no-history` for an ephemeral report.
+
+Create a snapshot at an explicit path without generating reports or changing
+history:
+
+```bash
+arachne snapshot --output .arachne/snapshots/baseline.json
+```
+
+Compare any two v1 snapshots. Human-readable output is the default; `--json`
+prints the diff contract and `--output` saves it:
+
+```bash
+arachne diff before.json after.json
+arachne diff before.json after.json --json --output architecture-diff.json
+```
+
+Diff events include added/removed agents and tables, table state transitions,
+writer and reader changes, cadence changes, introduced/resolved anomalies, new
+or removed dependencies, and static coupling changes. A coupling delta is a
+change in **resolved static call sites**, not runtime request traffic.
+
+Use the latest stored snapshot as the baseline for a non-mutating CI gate, or
+pass an explicit baseline:
+
+```bash
+arachne --ci
+arachne --ci --baseline .arachne/snapshots/main.json
+arachne --ci --baseline main.json --fail-on new-high,table-regression,new-starved
+arachne --ci --baseline main.json --max-call-site-increase 100
+```
+
+The default policy is `new-high`. Available policies are `new-high`,
+`new-anomaly`, `table-regression`, `new-orphaned`, `new-starved`, and
+`call-site-increase`. Configure defaults with `ciFailOn` and
+`ciMaxCallSiteIncrease`. CI exits `1` for policy regressions and `2` when a
+baseline or option is invalid; it does not write reports or history.
+
+The Explorer's **history** view exposes exact per-run counts plus searchable
+change events. Filter for terms such as `orphaned`, a table or agent name,
+`CALL_EDGE_ADDED`, or a specific run. Agent and table pages also show when the
+node was first seen, last changed, and its recent structural changes.
 
 ### Offline / air-gapped (`--offline`)
 
@@ -163,7 +232,7 @@ The block is delimited by `// ┌─ arachne …` / `// └ …`; re-running rep
 | `STUB_FUNCTION` | 🟠 warn | A trivial / gutted body — the rogue-commit signature. |
 | `ORPHAN_FUNCTION` | ⚪ candidate | Defined, no call seen. **Low confidence** — regex call-tracking is approximate, so orphans are reported separately and never counted as anomalies. |
 
-## Known limitations (it's a proof of concept)
+## Known limitations
 
 - Table extraction matches Drizzle (TS/JS) and **raw uppercase SQL** (Python).
   ORM calls that don't hit those shapes — e.g. SQLAlchemy `session.add(...)`,

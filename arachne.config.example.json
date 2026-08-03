@@ -19,6 +19,14 @@
   "scheduleFile": "server/scheduler.ts",
   "outDir": "docs/handover",
 
+  "//historyDir": "Every normal report run stores a versioned JSON architecture snapshot here. Pass --no-history for an ephemeral run.",
+  "historyDir": "docs/handover/arachne-history",
+  "historyMaxPoints": 90,
+
+  "//ciFailOn": "Policies: new-high, new-anomaly, table-regression, new-orphaned, new-starved, call-site-increase.",
+  "ciFailOn": ["new-high"],
+  "ciMaxCallSiteIncrease": null,
+
   "//mermaidJs": "Optional local Mermaid UMD for --offline (else node_modules / tmp cache / CDN fetch):",
   "mermaidJs": null,
 

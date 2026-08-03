@@ -20,19 +20,219 @@ import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
 
+import { createHash } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
+
 const ROOT = process.cwd();
-const ARGV = process.argv.slice(2);
+const RAW_ARGV = process.argv.slice(2);
+const COMMAND = ["snapshot", "diff"].includes(RAW_ARGV[0]) ? RAW_ARGV[0] : "analyze";
+const ARGV = COMMAND === "analyze" ? RAW_ARGV : RAW_ARGV.slice(1);
 const FLAGS = new Set(ARGV.filter((a) => a.startsWith("--")));
-// --agent accepts both `--agent=name` and `--agent name`
-let AGENT_TARGET = null;
-const agentEq = ARGV.find((a) => a.startsWith("--agent="));
-const agentIdx = ARGV.indexOf("--agent");
 const consumed = new Set();
-if (agentEq) AGENT_TARGET = agentEq.slice("--agent=".length) || null;
-else if (agentIdx >= 0) { AGENT_TARGET = ARGV[agentIdx + 1] || null; consumed.add(agentIdx + 1); }
-const CLI_ROOTS = ARGV.filter((a, i) => !a.startsWith("--") && !consumed.has(i));
+function option(name) {
+  const eq = ARGV.find((a) => a.startsWith(`--${name}=`));
+  if (eq) return eq.slice(name.length + 3) || null;
+  const i = ARGV.indexOf(`--${name}`);
+  if (i < 0) return null;
+  consumed.add(i + 1);
+  return ARGV[i + 1] || null;
+}
+// Value options accept both `--name=value` and `--name value`.
+const AGENT_TARGET = option("agent");
+const OUTPUT_PATH = option("output");
+const BASELINE_PATH = option("baseline");
+const FAIL_ON_ARG = option("fail-on");
+const MAX_CALL_SITE_INCREASE_ARG = option("max-call-site-increase");
+const POSITIONAL = ARGV.filter((a, i) => !a.startsWith("--") && !consumed.has(i));
+const CLI_ROOTS = COMMAND === "diff" ? [] : POSITIONAL;
 const MODE = FLAGS.has("--write") ? "write" : FLAGS.has("--check") ? "check" : "report";
 const FOCUS = FLAGS.has("--focus");   // data-flow web shows only high-severity strands
+const CI = FLAGS.has("--ci");
+const SNAPSHOT_SCHEMA_VERSION = 1;
+const ARACHNE_VERSION = "0.3.0";
+
+const stableList = (values) => [...new Set(values)].sort((a, b) => String(a).localeCompare(String(b)));
+const stableObject = (entries) => Object.fromEntries([...entries].sort((a, b) => a[0].localeCompare(b[0])));
+const analysisHash = (value) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
+const snapshotFileName = (snapshot) => {
+  const time = snapshot.capturedAt.replace(/[:.]/g, "-");
+  const source = snapshot.source?.commit?.slice(0, 12) || snapshot.analysisHash.slice(0, 12);
+  return `${time}_${source}.json`;
+};
+function readSnapshot(file) {
+  const value = JSON.parse(fs.readFileSync(file, "utf8"));
+  if (value?.kind !== "arachne-architecture-snapshot" || value.schemaVersion !== SNAPSHOT_SCHEMA_VERSION)
+    throw new Error(`${file} is not an Arachne architecture snapshot v${SNAPSHOT_SCHEMA_VERSION}`);
+  return value;
+}
+function writeSnapshot(file, snapshot) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, JSON.stringify(snapshot, null, 2) + "\n");
+}
+function loadSnapshots(dir) {
+  let names;
+  try { names = fs.readdirSync(dir).filter((name) => name.endsWith(".json")); }
+  catch { return []; }
+  const snapshots = [];
+  for (const name of names) {
+    try { snapshots.push(readSnapshot(path.join(dir, name))); }
+    catch (e) { console.error(`Skipping history snapshot ${name}: ${e.message}`); }
+  }
+  return snapshots.sort((a, b) => a.capturedAt.localeCompare(b.capturedAt));
+}
+function describeEvent(e) {
+  const d = e.delta == null ? "" : ` (${e.delta > 0 ? "+" : ""}${e.delta})`;
+  const pair = e.from == null && e.to == null ? "" : `: ${e.from ?? "none"} -> ${e.to ?? "none"}`;
+  return `${e.type} ${e.subject}${pair}${d}${e.detail ? ` - ${e.detail}` : ""}`;
+}
+function diffSnapshots(before, after) {
+  const events = [];
+  const add = (event) => events.push({ severity: "info", related: [], ...event });
+  const bAgents = before.agents || {}, aAgents = after.agents || {};
+  const bTables = before.tables || {}, aTables = after.tables || {};
+  for (const name of stableList([...Object.keys(bAgents), ...Object.keys(aAgents)])) {
+    const b = bAgents[name], a = aAgents[name];
+    if (!b) add({ type: "AGENT_ADDED", entity: "agent", subject: name, entityId: name, detail: `agent added in ${a.bucket}` });
+    else if (!a) add({ type: "AGENT_REMOVED", entity: "agent", subject: name, entityId: name, severity: "warn", detail: "agent removed" });
+    else if ((b.cadence?.human || null) !== (a.cadence?.human || null))
+      add({ type: "CADENCE_CHANGED", entity: "agent", subject: name, entityId: name,
+        from: b.cadence?.human || null, to: a.cadence?.human || null, detail: "scheduled cadence changed" });
+  }
+  for (const id of stableList([...Object.keys(bTables), ...Object.keys(aTables)])) {
+    const b = bTables[id], a = aTables[id];
+    if (!b) {
+      add({ type: "TABLE_ADDED", entity: "table", subject: a.name || id, entityId: id,
+        to: a.state, severity: a.state === "cross-bucket" ? "high" : a.state === "ok" ? "info" : "warn",
+        detail: `table added in ${a.state} state` });
+      continue;
+    }
+    if (!a) {
+      add({ type: "TABLE_REMOVED", entity: "table", subject: b.name || id, entityId: id,
+        from: b.state, severity: "warn", detail: "table removed" });
+      continue;
+    }
+    if (b.state !== a.state)
+      add({ type: "TABLE_STATE_CHANGED", entity: "table", subject: a.name || id, entityId: id,
+        from: b.state, to: a.state, severity: a.state === "cross-bucket" ? "high" : a.state === "ok" ? "info" : "warn",
+        detail: `table became ${a.state}` });
+    for (const field of ["writers", "readers"]) {
+      const beforeSet = new Set(b[field] || []), afterSet = new Set(a[field] || []);
+      const singular = field === "writers" ? "WRITER" : "READER";
+      for (const agent of stableList(afterSet)) if (!beforeSet.has(agent))
+        add({ type: `${singular}_ADDED`, entity: "table", subject: a.name || id, entityId: id,
+          related: [agent], detail: `${agent} started ${field === "writers" ? "writing" : "reading"} this table` });
+      for (const agent of stableList(beforeSet)) if (!afterSet.has(agent))
+        add({ type: `${singular}_REMOVED`, entity: "table", subject: a.name || id, entityId: id,
+          related: [agent], severity: "warn", detail: `${agent} stopped ${field === "writers" ? "writing" : "reading"} this table` });
+    }
+  }
+  const edgeMap = (snapshot) => new Map((snapshot.edges?.calls || []).map((e) => [`${e.from}\u0000${e.to}`, e]));
+  const bCalls = edgeMap(before), aCalls = edgeMap(after);
+  for (const key of stableList([...bCalls.keys(), ...aCalls.keys()])) {
+    const b = bCalls.get(key), a = aCalls.get(key);
+    const [from, to] = key.split("\u0000"), subject = `${from} -> ${to}`;
+    if (!b) add({ type: "CALL_EDGE_ADDED", entity: "call-edge", subject, entityId: key,
+      related: [from, to], to: a.callSites, detail: `new dependency with ${a.callSites} static call site${a.callSites === 1 ? "" : "s"}` });
+    else if (!a) add({ type: "CALL_EDGE_REMOVED", entity: "call-edge", subject, entityId: key,
+      related: [from, to], from: b.callSites, detail: "cross-agent dependency removed" });
+    else if (b.callSites !== a.callSites) {
+      const delta = a.callSites - b.callSites;
+      add({ type: "CALL_SITES_CHANGED", entity: "call-edge", subject, entityId: key,
+        related: [from, to], from: b.callSites, to: a.callSites, delta,
+        severity: delta > 0 ? "warn" : "info", detail: `static coupling ${delta > 0 ? "increased" : "decreased"} by ${Math.abs(delta)} call site${Math.abs(delta) === 1 ? "" : "s"}` });
+    }
+  }
+  const anomalyMap = (snapshot) => new Map((snapshot.anomalies || []).map((a) => [a.id || `${a.type}:${a.subject}`, a]));
+  const bAnomalies = anomalyMap(before), aAnomalies = anomalyMap(after);
+  for (const id of stableList([...bAnomalies.keys(), ...aAnomalies.keys()])) {
+    const b = bAnomalies.get(id), a = aAnomalies.get(id);
+    if (!b) add({ type: "ANOMALY_INTRODUCED", entity: "anomaly", subject: a.displaySubject || a.subject,
+      entityId: id, severity: a.sev, detail: `${a.type}: ${a.detail}` });
+    else if (!a) add({ type: "ANOMALY_RESOLVED", entity: "anomaly", subject: b.displaySubject || b.subject,
+      entityId: id, severity: "info", detail: `${b.type} resolved` });
+  }
+  const rank = { high: 0, warn: 1, info: 2 };
+  events.sort((a, b) => (rank[a.severity] ?? 3) - (rank[b.severity] ?? 3)
+    || a.type.localeCompare(b.type) || a.subject.localeCompare(b.subject));
+  const countKeys = stableList([...Object.keys(before.counts || {}), ...Object.keys(after.counts || {})]);
+  const counts = stableObject(countKeys.map((key) => [key, {
+    before: before.counts?.[key] || 0, after: after.counts?.[key] || 0,
+    delta: (after.counts?.[key] || 0) - (before.counts?.[key] || 0),
+  }]));
+  const introduced = events.filter((e) => e.type === "ANOMALY_INTRODUCED");
+  const resolved = events.filter((e) => e.type === "ANOMALY_RESOLVED");
+  return {
+    kind: "arachne-architecture-diff", schemaVersion: SNAPSHOT_SCHEMA_VERSION,
+    before: { capturedAt: before.capturedAt, analysisHash: before.analysisHash, source: before.source },
+    after: { capturedAt: after.capturedAt, analysisHash: after.analysisHash, source: after.source },
+    counts, events,
+    summary: {
+      changes: events.length,
+      introducedAnomalies: introduced.length,
+      resolvedAnomalies: resolved.length,
+      newHigh: introduced.filter((e) => e.severity === "high").length,
+      resolvedHigh: resolved.filter((e) => bAnomalies.get(e.entityId)?.sev === "high").length,
+      addedTables: events.filter((e) => e.type === "TABLE_ADDED").length,
+      removedTables: events.filter((e) => e.type === "TABLE_REMOVED").length,
+      addedAgents: events.filter((e) => e.type === "AGENT_ADDED").length,
+      removedAgents: events.filter((e) => e.type === "AGENT_REMOVED").length,
+      maxCallSiteIncrease: Math.max(0, ...events.filter((e) => e.type === "CALL_SITES_CHANGED").map((e) => e.delta || 0)),
+    },
+  };
+}
+function evaluatePolicies(diff, policies, maxCallSiteIncrease) {
+  const failures = [];
+  const has = (name) => policies.includes(name);
+  for (const event of diff.events) {
+    if (has("new-high") && event.type === "ANOMALY_INTRODUCED" && event.severity === "high") failures.push(event);
+    else if (has("new-anomaly") && event.type === "ANOMALY_INTRODUCED") failures.push(event);
+    else if (has("table-regression") && ((event.type === "TABLE_STATE_CHANGED" && event.to !== "ok")
+      || (event.type === "TABLE_ADDED" && event.to !== "ok"))) failures.push(event);
+    else if (has("new-orphaned") && ["TABLE_STATE_CHANGED", "TABLE_ADDED"].includes(event.type) && event.to === "orphaned") failures.push(event);
+    else if (has("new-starved") && ["TABLE_STATE_CHANGED", "TABLE_ADDED"].includes(event.type) && event.to === "starved") failures.push(event);
+    else if (has("call-site-increase") && event.type === "CALL_SITES_CHANGED"
+      && event.delta > (maxCallSiteIncrease ?? 0)) failures.push(event);
+  }
+  return failures;
+}
+function printDiff(diff) {
+  console.log(`Arachne architecture diff: ${diff.before.capturedAt} -> ${diff.after.capturedAt}`);
+  const deltas = ["tables", "agents", "functions", "anomalies", "high"]
+    .filter((key) => diff.counts[key])
+    .map((key) => `${key} ${diff.counts[key].delta >= 0 ? "+" : ""}${diff.counts[key].delta}`);
+  console.log(`Counts: ${deltas.join(" | ")}`);
+  console.log(`Changes: ${diff.summary.changes} | new high: ${diff.summary.newHigh} | resolved anomalies: ${diff.summary.resolvedAnomalies}`);
+  for (const event of diff.events) console.log(`  ${event.severity === "high" ? "!" : event.severity === "warn" ? "~" : "+"} ${describeEvent(event)}`);
+}
+
+if (COMMAND === "diff") {
+  if (POSITIONAL.length !== 2) {
+    console.error("Usage: arachne diff <before.json> <after.json> [--json] [--output <diff.json>] [--ci]");
+    process.exit(2);
+  }
+  try {
+    const diff = diffSnapshots(readSnapshot(path.resolve(ROOT, POSITIONAL[0])), readSnapshot(path.resolve(ROOT, POSITIONAL[1])));
+    if (OUTPUT_PATH) {
+      const out = path.resolve(ROOT, OUTPUT_PATH);
+      fs.mkdirSync(path.dirname(out), { recursive: true });
+      fs.writeFileSync(out, JSON.stringify(diff, null, 2) + "\n");
+    }
+    if (FLAGS.has("--json")) console.log(JSON.stringify(diff, null, 2)); else printDiff(diff);
+    if (CI) {
+      const policies = stableList((FAIL_ON_ARG || "new-high").split(",").map((x) => x.trim()).filter(Boolean));
+      const max = MAX_CALL_SITE_INCREASE_ARG == null ? null : Number(MAX_CALL_SITE_INCREASE_ARG);
+      const failures = evaluatePolicies(diff, policies, Number.isFinite(max) ? max : null);
+      if (failures.length) {
+        console.error(`CI policy failed: ${failures.length} regression${failures.length === 1 ? "" : "s"}.`);
+        process.exit(1);
+      }
+    }
+    process.exit(0);
+  } catch (e) {
+    console.error(`Arachne diff failed: ${e.message}`);
+    process.exit(2);
+  }
+}
 
 // ───────────────────────────── config ─────────────────────────────
 // Everything repo-specific lives here. Drop an `arachne.config.json` at the
@@ -60,6 +260,10 @@ const DEFAULTS = {
   severedAnchors: [],                                    // retired DBs/strands to flag (opt-in, e.g. ["helium"])
   scheduleFile: "server/scheduler.ts",                   // optional cadence source ({ name, intervalMs })
   outDir: "docs/handover",                               // where the reports are written
+  historyDir: "docs/handover/arachne-history",           // versioned JSON snapshots, one per report run
+  historyMaxPoints: 90,                                   // runs embedded in HTML history views
+  ciFailOn: ["new-high"],                                 // policies used by --ci
+  ciMaxCallSiteIncrease: null,                            // threshold used by call-site-increase policy
   buckets: [
     { match: "workers/agents/", name: "agents", agentSeg: 2 },
     { match: "workers/scrapers/", name: "scrapers", agentSeg: 2 },
@@ -325,7 +529,10 @@ const sevRank = { high: 0, warn: 1, info: 2 };
 anomalies.sort((a, b) => sevRank[a.sev] - sevRank[b.sev] || a.type.localeCompare(b.type));
 
 // ───────────────────────────── render ─────────────────────────────
-const stamp = new Date().toISOString().slice(0, 10);
+const capturedAtDate = new Date(process.env.ARACHNE_TIMESTAMP || Date.now());
+if (Number.isNaN(capturedAtDate.valueOf())) throw new Error("ARACHNE_TIMESTAMP must be a valid date/time");
+const capturedAt = capturedAtDate.toISOString();
+const stamp = capturedAt.slice(0, 10);
 const counts = {
   files: files.length,
   agents: [...agentFiles.keys()].length,
@@ -335,7 +542,180 @@ const counts = {
   high: anomalies.filter((a) => a.sev === "high").length,
   candidates: candidates.length,
   scheduled: cadenceReg.size,
+  callEdges: callEdges.size,
 };
+function stateForTable(table) {
+  const writers = tableWrites.get(table);
+  const readers = tableReads.get(table);
+  const writerNames = writers ? [...writers.keys()] : [];
+  const buckets = new Set(writerNames.map((agent) => writers.get(agent).bucket));
+  return writerNames.length && !readers?.size ? "orphaned" : !writerNames.length && readers?.size ? "starved"
+    : buckets.size > 1 ? "cross-bucket" : writerNames.length > 1 ? "multi-writer" : "ok";
+}
+function gitValue(args) {
+  try { return execFileSync("git", args, { cwd: ROOT, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim() || null; }
+  catch { return null; }
+}
+const sourceCommit = process.env.GITHUB_SHA || process.env.CI_COMMIT_SHA || process.env.BUILD_SOURCEVERSION || gitValue(["rev-parse", "HEAD"]);
+const sourceBranch = process.env.GITHUB_REF_NAME || process.env.CI_COMMIT_REF_NAME || process.env.BUILD_SOURCEBRANCHNAME
+  || gitValue(["branch", "--show-current"]);
+const agentBucket = {};
+for (const [bucket, set] of bucketInventory) for (const agent of set) agentBucket[agent] = bucket;
+const callEdgeList = [...callEdges.entries()].map(([key, callSites]) => {
+  const [from, to] = key.split(" ");
+  return { from, to, callSites };
+}).sort((a, b) => a.from.localeCompare(b.from) || a.to.localeCompare(b.to));
+const writeEdgeList = [];
+for (const [table, byAgent] of tableWrites) for (const [agent, meta] of byAgent)
+  writeEdgeList.push({ agent, table, tableName: disp(table), files: stableList(meta.files) });
+writeEdgeList.sort((a, b) => a.agent.localeCompare(b.agent) || a.table.localeCompare(b.table));
+const readEdgeList = [];
+for (const [table, readers] of tableReads) for (const agent of readers)
+  readEdgeList.push({ agent, table, tableName: disp(table) });
+readEdgeList.sort((a, b) => a.agent.localeCompare(b.agent) || a.table.localeCompare(b.table));
+const functionsByAgent = new Map();
+for (const fn of definedFns) {
+  if (!functionsByAgent.has(fn.agent)) functionsByAgent.set(fn.agent, []);
+  functionsByAgent.get(fn.agent).push(fn.name);
+}
+const snapshotAgents = stableObject([...agentFiles.keys()].map((agent) => {
+  const cadence = cadenceForAgent(agent);
+  return [agent, {
+    bucket: agentBucket[agent] || "other",
+    files: agentFiles.get(agent) || 0,
+    cadence: cadence ? { name: cadence.name || null, human: cadence.human, ms: cadence.ms || null } : null,
+    writes: stableList(writeEdgeList.filter((edge) => edge.agent === agent).map((edge) => edge.tableName)),
+    reads: stableList(readEdgeList.filter((edge) => edge.agent === agent).map((edge) => edge.tableName)),
+    callsOut: callEdgeList.filter((edge) => edge.from === agent).map((edge) => ({ agent: edge.to, callSites: edge.callSites })),
+    calledBy: callEdgeList.filter((edge) => edge.to === agent).map((edge) => ({ agent: edge.from, callSites: edge.callSites })),
+    functions: stableList(functionsByAgent.get(agent) || []),
+  }];
+}));
+const snapshotTables = stableObject([...allTables].map((table) => {
+  const writers = tableWrites.get(table) ? stableList(tableWrites.get(table).keys()) : [];
+  const readers = tableReads.get(table) ? stableList(tableReads.get(table)) : [];
+  const cadence = writers.map(cadenceForAgent).filter(Boolean).sort((a, b) => (a.ms || 1e18) - (b.ms || 1e18))[0];
+  return [table, {
+    id: table,
+    name: disp(table),
+    writers,
+    readers,
+    buckets: stableList(writers.map((agent) => agentBucket[agent] || "other")),
+    cadence: cadence ? { name: cadence.name || null, human: cadence.human, ms: cadence.ms || null } : null,
+    state: stateForTable(table),
+  }];
+}));
+const snapshotAnomalies = anomalies.map((a) => ({
+  id: `${a.type}:${a.subject}`,
+  ...a,
+  displaySubject: allTables.has(a.subject) ? disp(a.subject) : a.subject,
+}));
+const snapshotCandidates = candidates.map((candidate) => ({ id: `${candidate.type}:${candidate.subject}`, ...candidate }));
+const snapshotCore = {
+  roots: stableList(ROOTS.map((root) => root.split(path.sep).join("/"))),
+  counts,
+  agents: snapshotAgents,
+  tables: snapshotTables,
+  edges: { writes: writeEdgeList, reads: readEdgeList, calls: callEdgeList },
+  anomalies: snapshotAnomalies,
+  candidates: snapshotCandidates,
+};
+const currentSnapshot = {
+  kind: "arachne-architecture-snapshot",
+  schemaVersion: SNAPSHOT_SCHEMA_VERSION,
+  tool: { name: "arachne-web", version: ARACHNE_VERSION },
+  capturedAt,
+  stamp,
+  source: { commit: sourceCommit, branch: sourceBranch },
+  analysisHash: analysisHash(snapshotCore),
+  ...snapshotCore,
+};
+const historyDir = path.resolve(ROOT, CONFIG.historyDir || path.join(CONFIG.outDir, "arachne-history"));
+
+if (COMMAND === "snapshot") {
+  const out = OUTPUT_PATH === "-" ? null : path.resolve(ROOT, OUTPUT_PATH || path.join(historyDir, snapshotFileName(currentSnapshot)));
+  if (out) {
+    writeSnapshot(out, currentSnapshot);
+    console.log(`Snapshot: ${path.relative(ROOT, out)} (${currentSnapshot.analysisHash.slice(0, 12)})`);
+  } else console.log(JSON.stringify(currentSnapshot, null, 2));
+  process.exit(0);
+}
+
+const storedSnapshots = FLAGS.has("--no-history") ? [] : loadSnapshots(historyDir);
+let baselineSnapshot = storedSnapshots.at(-1) || null;
+if (BASELINE_PATH) {
+  try { baselineSnapshot = readSnapshot(path.resolve(ROOT, BASELINE_PATH)); }
+  catch (e) { console.error(`Could not read --baseline: ${e.message}`); process.exit(2); }
+}
+const currentDiff = baselineSnapshot ? diffSnapshots(baselineSnapshot, currentSnapshot) : null;
+
+if (CI) {
+  if (!baselineSnapshot) {
+    console.error("Arachne CI needs a baseline snapshot. Pass --baseline <snapshot.json> or commit historyDir.");
+    process.exit(2);
+  }
+  const configured = Array.isArray(CONFIG.ciFailOn) ? CONFIG.ciFailOn : ["new-high"];
+  const policies = stableList(FAIL_ON_ARG ? FAIL_ON_ARG.split(",").map((x) => x.trim()).filter(Boolean) : configured);
+  const rawMax = MAX_CALL_SITE_INCREASE_ARG ?? CONFIG.ciMaxCallSiteIncrease;
+  const maxCallSiteIncrease = rawMax == null ? null : Number(rawMax);
+  if (rawMax != null && !Number.isFinite(maxCallSiteIncrease)) {
+    console.error("--max-call-site-increase must be a number");
+    process.exit(2);
+  }
+  if (maxCallSiteIncrease != null && !policies.includes("call-site-increase")) policies.push("call-site-increase");
+  printDiff(currentDiff);
+  if (OUTPUT_PATH) {
+    const out = path.resolve(ROOT, OUTPUT_PATH);
+    fs.mkdirSync(path.dirname(out), { recursive: true });
+    fs.writeFileSync(out, JSON.stringify(currentDiff, null, 2) + "\n");
+  }
+  const failures = evaluatePolicies(currentDiff, policies, maxCallSiteIncrease);
+  if (failures.length) {
+    console.error(`CI policy failed (${policies.join(", ")}):`);
+    for (const event of failures) console.error(`  ${describeEvent(event)}`);
+    process.exit(1);
+  }
+  console.log(`CI policy passed (${policies.join(", ") || "no policies"}).`);
+  process.exit(0);
+}
+
+function buildHistoryPayload(stored, current) {
+  const snapshots = [...stored.filter((s) => s.capturedAt !== current.capturedAt || s.analysisHash !== current.analysisHash), current]
+    .sort((a, b) => a.capturedAt.localeCompare(b.capturedAt));
+  const entityMeta = { agents: {}, tables: {} };
+  for (const snapshot of snapshots) {
+    for (const name of Object.keys(snapshot.agents || {}))
+      if (!entityMeta.agents[name]) entityMeta.agents[name] = { firstSeen: snapshot.capturedAt, lastChanged: snapshot.capturedAt };
+    for (const table of Object.values(snapshot.tables || {}))
+      if (!entityMeta.tables[table.name]) entityMeta.tables[table.name] = { firstSeen: snapshot.capturedAt, lastChanged: snapshot.capturedAt };
+  }
+  const events = [];
+  for (let i = 1; i < snapshots.length; i++) {
+    const before = snapshots[i - 1], after = snapshots[i], diff = diffSnapshots(before, after);
+    for (const event of diff.events) {
+      const timed = { ...event, fromCapturedAt: before.capturedAt, capturedAt: after.capturedAt };
+      events.push(timed);
+      if (event.entity === "agent" && entityMeta.agents[event.subject]) entityMeta.agents[event.subject].lastChanged = after.capturedAt;
+      if (event.entity === "table" && entityMeta.tables[event.subject]) entityMeta.tables[event.subject].lastChanged = after.capturedAt;
+      for (const related of event.related || []) if (entityMeta.agents[related]) entityMeta.agents[related].lastChanged = after.capturedAt;
+    }
+  }
+  const maxPoints = Math.max(2, Number(CONFIG.historyMaxPoints) || 90);
+  const visible = snapshots.slice(-maxPoints);
+  return {
+    schemaVersion: SNAPSHOT_SCHEMA_VERSION,
+    points: visible.map((snapshot) => ({
+      capturedAt: snapshot.capturedAt,
+      analysisHash: snapshot.analysisHash,
+      source: snapshot.source,
+      counts: snapshot.counts,
+    })),
+    events: events.slice(-5000),
+    entities: entityMeta,
+    currentDiff,
+  };
+}
+const historyPayload = buildHistoryPayload(storedSnapshots, currentSnapshot);
 const tbl = (rows) => rows.map((r) => "| " + r.join(" | ") + " |").join("\n");
 const sevIcon = { high: "🔴", warn: "🟠", info: "⚪" };
 
@@ -409,6 +789,32 @@ function lifecycleView() {
 
 const web1 = dataFlowWeb();
 const web2 = callWeb();
+const historyRows = historyPayload.points.map((point, index, points) => {
+  const previous = points[index - 1];
+  const delta = previous ? point.counts.anomalies - previous.counts.anomalies : null;
+  return [
+    point.capturedAt.replace("T", " ").replace(/:\d\d\.\d\d\dZ$/, "Z"),
+    String(point.counts.tables), String(point.counts.agents), String(point.counts.functions),
+    String(point.counts.anomalies), String(point.counts.high),
+    delta == null ? "baseline" : `${delta >= 0 ? "+" : ""}${delta} anomalies`,
+    point.source?.commit ? `\`${point.source.commit.slice(0, 8)}\`` : "-",
+  ];
+});
+const historyChangesMd = currentDiff?.events.length
+  ? currentDiff.events.slice(0, 30).map((event) => `- **${event.type}** \`${event.subject}\` - ${event.detail}`).join("\n")
+    + (currentDiff.events.length > 30 ? `\n- _...and ${currentDiff.events.length - 30} more changes in the explorer._` : "")
+  : currentDiff ? "_No architectural changes from the selected baseline._"
+    : "_First snapshot captured. Changes will appear after the next run._";
+const historyView = `${tbl([
+  ["Captured", "Tables", "Agents", "Functions", "Anomalies", "High", "Change", "Commit"],
+  ["---", "---", "---", "---", "---", "---", "---", "---"],
+  ...historyRows,
+])}
+
+### Since the previous snapshot
+
+${historyChangesMd}`;
+
 const inventoryView = tbl([["Bucket", "Agents", "Count"], ["---", "---", "---"],
   ...[...bucketInventory.entries()].sort((a, b) => b[1].size - a[1].size)
     .map(([b, s]) => [b, [...s].sort().slice(0, 8).join(", ") + (s.size > 8 ? " …" : ""), String(s.size)])]);
@@ -426,6 +832,10 @@ const md = `# Arachne — architecture web report
 | Files | Agents | Tables | Functions | Scheduled | Anomalies | High | Orphan candidates |
 |---|---|---|---|---|---|---|---|
 | ${counts.files} | ${counts.agents} | ${counts.tables} | ${counts.functions} | ${counts.scheduled} | ${counts.anomalies} | ${counts.high} | ${counts.candidates} |
+
+## Architecture history
+
+${historyView}
 
 ## Threads that do not look as they should
 
@@ -550,6 +960,33 @@ const mermaidScript = (opts, app = "") => MERMAID_INLINE
 
 // self-contained HTML viewer — renders the webs client-side (mermaid via CDN),
 // so you can zoom/pan and export to SVG for slides without a local Chromium.
+const HTML_ESCAPES = { 38: "&amp;", 60: "&lt;", 62: "&gt;", 34: "&quot;", 39: "&#39;" };
+const escapeHtml = (value) => String(value).replace(/[&<>"']/g, (char) => HTML_ESCAPES[char.charCodeAt(0)]);
+function sparkline(values, color) {
+  if (values.length < 2) return `<span class="spark-empty">baseline captured</span>`;
+  const width = 180, height = 42, min = Math.min(...values), max = Math.max(...values), range = max - min || 1;
+  const points = values.map((value, index) => {
+    const x = 4 + index * ((width - 8) / (values.length - 1));
+    const y = height - 5 - ((value - min) / range) * (height - 10);
+    return `${x.toFixed(1)},${y.toFixed(1)}`;
+  }).join(" ");
+  return `<svg class="spark" viewBox="0 0 ${width} ${height}" role="img" aria-label="values ${values.join(", ")}"><polyline points="${points}" fill="none" stroke="${color}" stroke-width="2.5" vector-effect="non-scaling-stroke"/></svg>`;
+}
+
+function historyMetric(label, key, color) {
+  const values = historyPayload.points.map((point) => point.counts[key] || 0);
+  const current = values.at(-1) || 0, previous = values.at(-2), delta = previous == null ? null : current - previous;
+  return `<article class="metric"><span>${label}</span><strong>${current}</strong>${sparkline(values, color)}<small>${delta == null ? "first snapshot" : `${delta >= 0 ? "+" : ""}${delta} since previous run`}</small></article>`;
+}
+const latestEventsHtml = currentDiff?.events.length
+  ? `<ol class="changes">${currentDiff.events.slice(0, 12).map((event) => `<li class="${event.severity}"><b>${escapeHtml(event.type)}</b> <code>${escapeHtml(event.subject)}</code><span>${escapeHtml(event.detail)}</span></li>`).join("")}</ol>
+    ${currentDiff.events.length > 12 ? `<p class="muted">${currentDiff.events.length - 12} more changes are searchable in the explorer.</p>` : ""}`
+  : `<p class="muted">${currentDiff ? "No architecture changes from the previous snapshot." : "First snapshot captured; changes appear after the next run."}</p>`;
+const historyTableHtml = `<div class="history-table"><table><thead><tr><th>Captured</th><th>Tables</th><th>Agents</th><th>Functions</th><th>Anomalies</th><th>High</th><th>Commit</th></tr></thead><tbody>${historyPayload.points.slice(-15).reverse().map((point) => `<tr><td>${escapeHtml(point.capturedAt.replace("T", " ").replace(/:\d\d\.\d\d\dZ$/, "Z"))}</td><td>${point.counts.tables}</td><td>${point.counts.agents}</td><td>${point.counts.functions}</td><td>${point.counts.anomalies}</td><td>${point.counts.high}</td><td>${point.source?.commit ? `<code>${escapeHtml(point.source.commit.slice(0, 8))}</code>` : "-"}</td></tr>`).join("")}</tbody></table></div>`;
+const staticHistoryHtml = `<section id="history"><div class="section-head"><div><h2>Architecture history</h2><p class="muted">Exact values by analysis run. Each sparkline uses its own labeled scale.</p></div><a href="arachne-explorer.html#history">Search all changes in the explorer</a></div>
+  <div class="metrics">${historyMetric("Tables", "tables", "#315f9d")}${historyMetric("Agents", "agents", "#7a5b12")}${historyMetric("Anomalies", "anomalies", "#b14a36")}${historyMetric("High severity", "high", "#8e2430")}</div>
+  ${historyTableHtml}<h3>Since the previous snapshot</h3>${latestEventsHtml}</section>`;
+
 const html = `<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Arachne — web viewer (${stamp})</title>
@@ -563,6 +1000,17 @@ const html = `<!doctype html><html lang="en"><head><meta charset="utf-8">
   .hi { color: #d00; font-weight: 600; }
   .legend { font-size: 13px; opacity: .8; margin: .3rem 0 .6rem; }
   .legend b.w { color: #dd1133; } .legend b.r { color: #1577d6; }
+  .section-head { display:flex; align-items:end; justify-content:space-between; gap:1rem; }
+  .section-head h2,.section-head p { margin:.2rem 0; } .section-head a { color:#315f9d; }
+  .muted { opacity:.65; } .metrics { display:grid; grid-template-columns:repeat(4,minmax(150px,1fr)); gap:.8rem; margin:1rem 0; }
+  .metric { border:1px solid #8884; border-radius:10px; padding:.8rem; display:grid; grid-template-columns:1fr auto; align-items:end; }
+  .metric span,.metric small { opacity:.7; } .metric strong { font-size:1.7rem; } .metric .spark,.metric .spark-empty { grid-column:1/-1; width:100%; height:42px; margin:.3rem 0; }
+  .spark-empty { display:flex; align-items:center; font-size:.85rem; opacity:.55; }
+  .history-table { overflow:auto; border:1px solid #8884; border-radius:10px; }
+  table { width:100%; border-collapse:collapse; } th,td { text-align:left; padding:.55rem .7rem; border-bottom:1px solid #8883; white-space:nowrap; } th { font-size:.78rem; text-transform:uppercase; opacity:.65; }
+  .changes { padding-left:1.4rem; } .changes li { padding:.35rem .2rem; } .changes li.high { border-left:3px solid #8e2430; padding-left:.6rem; } .changes li.warn { border-left:3px solid #b8862d; padding-left:.6rem; }
+  .changes span { display:block; opacity:.7; }
+  @media(max-width:760px){body{padding:1rem}.metrics{grid-template-columns:1fr 1fr}.section-head{display:block}}
 </style></head><body>
 <h1>🕸️ Arachne</h1>
 <p class="sub">Generated ${stamp} · roots ${ROOTS.join(", ")} · deterministic, no LLM</p>
@@ -573,6 +1021,7 @@ const html = `<!doctype html><html lang="en"><head><meta charset="utf-8">
   <span class="stat"><b>${counts.scheduled}</b> cadences</span>
   <span class="stat"><b class="hi">${counts.high}</b> high-severity anomalies</span>
 </p>
+${staticHistoryHtml}
 <section><h2>Web 1 — data-flow (architecture × tables)</h2>
   <p class="legend"><b class="w">━━ write</b> &nbsp; <b class="r">┅┅ read</b> &nbsp; · red node = table, blue node = agent</p>
   <div class="web"><pre class="mermaid">${web1}</pre></div></section>
@@ -587,27 +1036,26 @@ ${mermaidScript('{ startOnLoad: true, securityLevel: "loose", maxEdges: 2000, th
 // ───────── interactive explorer: click a node → its details + a small ego-web ─────────
 // The full web is a hairball at this scale; the explorer flips it around — you
 // navigate node-by-node and only ever render one legible neighbourhood.
-const agentBucket = {};
-for (const [b, set] of bucketInventory) for (const a of set) agentBucket[a] = b;
 const EX = { stamp, counts, agents: {}, tables: {} };
-const ea = (a) => (EX.agents[a] ||= { bucket: agentBucket[a] || "other", cadence: (cadenceForAgent(a) || {}).human || null, writes: [], reads: [], out: [], in: [], fns: [] });
-for (const [t, byA] of tableWrites) for (const a of byA.keys()) ea(a).writes.push(disp(t));
-for (const [t, rs] of tableReads) for (const a of rs) ea(a).reads.push(disp(t));
-for (const [k, w] of callEdges) { const [from, to] = k.split(" "); ea(from).out.push([to, w]); ea(to).in.push([from, w]); }
-{
-  const seen = {};
-  for (const f of definedFns) { const s = (seen[f.agent] ||= new Set()); if (s.size < 80) s.add(f.name); }
-  for (const a in EX.agents) EX.agents[a].fns = [...(seen[a] || [])].sort();
-}
-for (const a in EX.agents) { EX.agents[a].out.sort((x, y) => y[1] - x[1]); EX.agents[a].in.sort((x, y) => y[1] - x[1]); }
-for (const t of allTables) {
-  const writers = tableWrites.get(t) ? [...tableWrites.get(t).keys()] : [];
-  const readers = tableReads.get(t) ? [...tableReads.get(t)] : [];
-  const buckets = new Set(writers.map((a) => agentBucket[a]));
-  const state = writers.length && !readers.length ? "orphaned" : !writers.length ? "starved"
-    : buckets.size > 1 ? "cross-bucket" : writers.length > 1 ? "multi-writer" : "ok";
-  EX.tables[disp(t)] = { writers, readers, state };
-}
+for (const [name, agent] of Object.entries(currentSnapshot.agents)) EX.agents[name] = {
+  bucket: agent.bucket,
+  cadence: agent.cadence?.human || null,
+  writes: agent.writes,
+  reads: agent.reads,
+  out: agent.callsOut.map((edge) => [edge.agent, edge.callSites]).sort((a, b) => b[1] - a[1]),
+  in: agent.calledBy.map((edge) => [edge.agent, edge.callSites]).sort((a, b) => b[1] - a[1]),
+  fns: agent.functions.slice(0, 80),
+  functionCount: agent.functions.length,
+};
+for (const table of Object.values(currentSnapshot.tables)) EX.tables[table.name] = {
+  id: table.id,
+  writers: table.writers,
+  readers: table.readers,
+  state: table.state,
+  cadence: table.cadence?.human || null,
+};
+const EX_JSON = JSON.stringify(EX).replace(/</g, "\\u003c");
+const HISTORY_JSON = JSON.stringify(historyPayload).replace(/</g, "\\u003c");
 const mmExplorerOpen = MERMAID_INLINE
   ? `<script>${MERMAID_INLINE}</script>\n<script>\nmermaid.initialize({startOnLoad:false,securityLevel:"loose",theme:"default"});`
   : `<script type="module">\nimport mermaid from "${MERMAID_ESM}";\nmermaid.initialize({startOnLoad:false,securityLevel:"loose",theme:"default"});`;
@@ -629,11 +1077,20 @@ const explorerHtml = `<!doctype html><meta charset="utf-8"><title>Arachne explor
  #hd a{font-size:12px;text-decoration:none;color:#06c;cursor:pointer}
  .gloss dt{font-weight:700;margin-top:10px} .gloss dd{margin:2px 0 2px 0;opacity:.85}
  .gloss{max-width:720px} .sw{display:inline-block;width:26px;height:0;border-top-width:3px;vertical-align:middle;margin-right:4px}
+ .history-head{display:flex;align-items:end;justify-content:space-between;gap:12px;max-width:1100px}.history-head p{margin:.2rem 0;opacity:.65}
+ .metrics{display:grid;grid-template-columns:repeat(4,minmax(145px,1fr));gap:10px;margin:16px 0;max-width:1100px}
+ .metric{border:1px solid #ddd;border-radius:9px;padding:10px;display:grid;grid-template-columns:1fr auto;align-items:end}.metric strong{font-size:24px}.metric small,.metric span{opacity:.65}.metric svg,.metric .empty{grid-column:1/-1;width:100%;height:38px;margin-top:5px}.metric .empty{display:flex;align-items:center}
+ .history-controls{display:flex;gap:8px;flex-wrap:wrap;margin:14px 0}.history-controls input,.history-controls select{padding:7px;border:1px solid #bbb;border-radius:6px;background:#fff;color:#111}
+ .events{max-width:1100px}.event{display:grid;grid-template-columns:145px 180px minmax(180px,1fr);gap:10px;padding:9px 10px;border-bottom:1px solid #eee;border-left:3px solid #9aa}.event.high{border-left-color:#8e2430}.event.warn{border-left-color:#b8862d}.event time{font:12px ui-monospace,monospace;opacity:.65}.event b{font-size:12px}.event span{display:block;opacity:.72;margin-top:2px}
+ .run-table{overflow:auto;max-width:1100px;border:1px solid #ddd;border-radius:9px;margin-top:18px}.run-table table{width:100%;border-collapse:collapse}.run-table th,.run-table td{text-align:left;padding:7px 9px;border-bottom:1px solid #eee;white-space:nowrap}.run-table th{font-size:11px;text-transform:uppercase;opacity:.6}
+ .meta{display:flex;gap:7px;flex-wrap:wrap;margin:-5px 0 12px}.meta span{font-size:12px;border:1px solid #ddd;border-radius:11px;padding:2px 8px}.recent{max-width:900px;margin-top:18px}.recent .event{grid-template-columns:115px 160px minmax(180px,1fr)}
+ @media(max-width:760px){body{display:block;height:auto}#side{width:auto;height:42vh;border-right:0;border-bottom:1px solid #ccc}#main{padding:15px}.metrics{grid-template-columns:1fr 1fr}.event,.recent .event{grid-template-columns:1fr}.history-head{display:block}}
 </style>
 <div id="side"><div id="hd"><b>🕸️ Arachne</b><a id="gloss">📖 glossary</a></div><input id="q" placeholder="filter agents & tables…"><div id="lists"></div></div>
 <div id="main"></div>
 ${mmExplorerOpen}
-const D = ${JSON.stringify(EX)};
+const D = ${EX_JSON};
+const H = ${HISTORY_JSON};
 const lists=document.getElementById("lists"), main=document.getElementById("main"), q=document.getElementById("q");
 const id=s=>s.replace(/\\W/g,"_"), esc=s=>s.replace(/"/g,"&quot;");
 const AN=Object.keys(D.agents).sort(), TN=Object.keys(D.tables).sort();
@@ -647,6 +1104,19 @@ function renderLists(f){
 q.oninput=()=>renderLists(q.value);
 function go(e){const x=e.target.closest("[data-go]")||e.target.closest(".item"); if(!x)return; select(x.dataset.got||x.dataset.t, x.dataset.go||x.dataset.n);}
 lists.onclick=go; main.onclick=go;
+const HC={38:"&amp;",60:"&lt;",62:"&gt;",34:"&quot;",39:"&#39;"};
+const eh=s=>String(s).replace(/[&<>"']/g,c=>HC[c.charCodeAt(0)]);
+const shortTime=s=>s.replace("T"," ").replace(/:\d\d\.\d\d\dZ$/, "Z");
+function historySpark(values,color){
+  if(values.length<2)return "<div class=empty>baseline captured</div>";
+  const w=180,h=38,min=Math.min(...values),max=Math.max(...values),range=max-min||1;
+  const pts=values.map((v,i)=>(4+i*((w-8)/(values.length-1))).toFixed(1)+","+(h-5-((v-min)/range)*(h-10)).toFixed(1)).join(" ");
+  return "<svg viewBox='0 0 "+w+" "+h+"' role=img aria-label='values "+values.join(", ")+"'><polyline points='"+pts+"' fill=none stroke='"+color+"' stroke-width=2.5 vector-effect=non-scaling-stroke /></svg>";
+}
+function historyMetric(label,key,color){
+  const values=H.points.map(p=>p.counts[key]||0),cur=values.at(-1)||0,prev=values.at(-2),delta=prev==null?null:cur-prev;
+  return "<article class=metric><span>"+label+"</span><strong>"+cur+"</strong>"+historySpark(values,color)+"<small>"+(delta==null?"first snapshot":(delta>=0?"+":"")+delta+" since previous run")+"</small></article>";
+}
 const chip=(n,t)=>"<span class=pill style='cursor:pointer' data-go=\\""+esc(n)+"\\" data-got="+t+">"+n+"</span>";
 function agentEgo(n){const a=D.agents[n],L=["graph LR","AGENT[\\""+n+"\\"]:::c"],wi=[],ri=[],ci=[];let e=0;
   a.writes.forEach(t=>{L.push("AGENT-->tb_"+id(t)+"[\\""+t+"\\"]:::t");wi.push(e++);});
@@ -665,6 +1135,26 @@ function tableEgo(n){const t=D.tables[n],L=["graph LR","T([\\""+n+"\\"]):::c"],w
   if(wi.length)L.push("linkStyle "+wi.join(",")+" stroke:#dd1133,stroke-width:2px;");
   if(ri.length)L.push("linkStyle "+ri.join(",")+" stroke:#1577d6,stroke-width:1.5px,stroke-dasharray:5 4;");
   return L.join("\\n");}
+function eventCategory(type){
+  if(type.startsWith("ANOMALY_"))return "anomalies";
+  if(type.startsWith("CALL_"))return "coupling";
+  if(type.includes("WRITER")||type.includes("READER"))return "data-flow";
+  if(type.startsWith("TABLE_"))return "tables";
+  return "agents";
+}
+function eventHtml(e){
+  const subject=e.entity==="table"&&D.tables[e.subject]?chip(e.subject,"table"):e.entity==="agent"&&D.agents[e.subject]?chip(e.subject,"agent"):"<code>"+eh(e.subject)+"</code>";
+  return "<div class='event "+e.severity+"'><time>"+shortTime(e.capturedAt||H.points.at(-1).capturedAt)+"</time><b>"+eh(e.type)+"</b><div>"+subject+"<span>"+eh(e.detail||"")+"</span></div></div>";
+}
+function entityHistory(type,name){
+  const meta=H.entities[type+"s"]&&H.entities[type+"s"][name];
+  if(!meta)return "";
+  return "<div class=meta><span>first seen "+shortTime(meta.firstSeen)+"</span><span>last changed "+shortTime(meta.lastChanged)+"</span></div>";
+}
+function recentChanges(type,name){
+  const found=H.events.filter(e=>(e.entity===type&&e.subject===name)||(e.related||[]).includes(name)).slice(-8).reverse();
+  return found.length?"<section class=recent><h3>Recent architecture changes</h3>"+found.map(eventHtml).join("")+"</section>":"";
+}
 async function draw(code){const el=document.getElementById("dia");try{const{svg}=await mermaid.render("m"+Math.random().toString(36).slice(2),code);el.innerHTML=svg;}catch(err){el.textContent=err.message;}}
 function select(type,name){
   if(type==="agent"){const a=D.agents[name];if(!a)return;
@@ -682,6 +1172,33 @@ function select(type,name){
     h+="<div class=diagram id=dia>…</div>";main.innerHTML=h;draw(tableEgo(name));
   }
 }
+const selectWithoutHistory=select;
+select=function(type,name){
+  selectWithoutHistory(type,name);
+  main.insertAdjacentHTML("afterbegin",entityHistory(type,name));
+  main.insertAdjacentHTML("beforeend",recentChanges(type,name));
+  location.hash=type+":"+encodeURIComponent(name);
+};
+function renderHistoryEvents(){
+  const text=(document.getElementById("changeQ").value||"").toLowerCase(), category=document.getElementById("changeType").value, run=document.getElementById("changeRun").value;
+  const found=[...H.events].reverse().filter(e=>(!text||(e.type+" "+e.subject+" "+(e.detail||"")+" "+(e.related||[]).join(" ")).toLowerCase().includes(text))&&(!category||eventCategory(e.type)===category)&&(!run||e.capturedAt===run));
+  document.getElementById("eventCount").textContent=found.length+" matching change"+(found.length===1?"":"s");
+  document.getElementById("events").innerHTML=found.length?found.slice(0,400).map(eventHtml).join(""):"<p style='opacity:.65'>No changes match these filters.</p>";
+}
+function showHistory(){
+  location.hash="history";
+  const latest=H.currentDiff&&H.currentDiff.summary;
+  let h="<div class=history-head><div><h2>Architecture history</h2><p>Exact values and deterministic change events by analysis run.</p></div>"+(latest?"<div><b>"+latest.changes+"</b> changes &middot; <b>"+latest.newHigh+"</b> new high severity</div>":"<div>First snapshot captured</div>")+"</div>";
+  h+="<div class=metrics>"+historyMetric("Tables","tables","#315f9d")+historyMetric("Agents","agents","#7a5b12")+historyMetric("Anomalies","anomalies","#b14a36")+historyMetric("High severity","high","#8e2430")+"</div>";
+  const runs=[...new Set(H.events.map(e=>e.capturedAt))].reverse();
+  h+="<div class=history-controls><input id=changeQ placeholder='search table, agent, state, dependency...'><select id=changeType><option value=''>all change types</option><option value=tables>table states</option><option value=data-flow>writers & readers</option><option value=coupling>call coupling</option><option value=anomalies>anomalies</option><option value=agents>agents & cadence</option></select><select id=changeRun><option value=''>all runs</option>"+runs.map(r=>"<option value='"+eh(r)+"'>"+shortTime(r)+"</option>").join("")+"</select><span id=eventCount></span></div><div class=events id=events></div>";
+  h+="<div class=run-table><table><thead><tr><th>Captured</th><th>Tables</th><th>Agents</th><th>Functions</th><th>Anomalies</th><th>High</th><th>Commit</th></tr></thead><tbody>"+[...H.points].reverse().map(p=>"<tr><td>"+shortTime(p.capturedAt)+"</td><td>"+p.counts.tables+"</td><td>"+p.counts.agents+"</td><td>"+p.counts.functions+"</td><td>"+p.counts.anomalies+"</td><td>"+p.counts.high+"</td><td>"+(p.source&&p.source.commit?"<code>"+eh(p.source.commit.slice(0,8))+"</code>":"-")+"</td></tr>").join("")+"</tbody></table></div>";
+  main.innerHTML=h;
+  document.getElementById("changeQ").oninput=renderHistoryEvents;
+  document.getElementById("changeType").onchange=renderHistoryEvents;
+  document.getElementById("changeRun").onchange=renderHistoryEvents;
+  renderHistoryEvents();
+}
 function showGloss(){main.innerHTML=
  "<h2>📖 Glossary</h2><dl class=gloss>"+
  "<dt>Agent</dt><dd>A unit of code grouped from a folder of files (e.g. <b>states</b>, <b>server/routes</b>). Many files fold into one agent.</dd>"+
@@ -696,10 +1213,18 @@ function showGloss(){main.innerHTML=
  "<dt>functions</dt><dd>Functions defined in the agent (first 80 shown).</dd>"+
  "<dt>ego-web</dt><dd>The small diagram: the selected node centred with only its direct neighbours, so it stays legible.</dd>"+
  "<dt>Table states</dt><dd><b>ok</b> = single writer · <b>multi-writer</b> = several writers, no clear owner · <b>cross-bucket</b> = writers span architectural lines (migration drift) · <b>orphaned</b> = written but never read (dead data) · <b>starved</b> = read but never written (always empty/stale).</dd>"+
+ "<dt>architecture snapshot</dt><dd>A versioned JSON record of the agents, tables, states, anomalies, and static call-site edges found in one deterministic analysis run.</dd>"+
+ "<dt>architecture history</dt><dd>Changes between snapshots. Search by table, agent, state, dependency, or run to see when a relationship first appeared or changed.</dd>"+
+ "<dt>first seen / last changed</dt><dd>The first snapshot containing a node and the most recent snapshot where Arachne detected a related structural change.</dd>"+
  "</dl><p style='opacity:.6'>Pick an agent or table on the left, or click any chip to jump.</p>";}
-document.getElementById("gloss").onclick=showGloss;
+const glossLink=document.getElementById("gloss");
+glossLink.insertAdjacentHTML("beforebegin","<a id=history>history</a>");
+glossLink.onclick=()=>{location.hash="glossary";showGloss();};
+document.getElementById("history").onclick=showHistory;
 renderLists("");
-showGloss();
+if(location.hash.startsWith("#agent:")||location.hash.startsWith("#table:")){
+  const parts=location.hash.slice(1).split(":"),type=parts.shift(),name=decodeURIComponent(parts.join(":"));select(type,name);
+}else if(location.hash==="#glossary")showGloss();else showHistory();
 </script>`;
 
 const offlineBuild = writeReports && !!MERMAID_INLINE;   // we actually have inline Mermaid
@@ -707,14 +1232,23 @@ if (offlineBuild) {
   // additive, git-ignored, self-contained copies — never overwrite the committed CDN files
   fs.writeFileSync(path.join(outDir, "arachne-web.offline.html"), html);
   fs.writeFileSync(path.join(outDir, "arachne-explorer.offline.html"), explorerHtml);
+  if (!FLAGS.has("--no-history")) {
+    const historyFile = path.join(historyDir, snapshotFileName(currentSnapshot));
+    writeSnapshot(historyFile, currentSnapshot);
+    console.log(`History:  ${path.relative(ROOT, historyFile)}`);
+  }
   console.log(`Offline:  ${path.join(CONFIG.outDir, "arachne-explorer.offline.html")}  ← self-contained, no network (git-ignored)`);
 } else if (writeReports) {
   fs.writeFileSync(path.join(outDir, "arachne-tables.md"), manifestDoc);
   fs.writeFileSync(path.join(outDir, "arachne-web.md"), md);
   fs.writeFileSync(path.join(outDir, "arachne-web.html"), html);
   fs.writeFileSync(path.join(outDir, "arachne-explorer.html"), explorerHtml);
-  fs.writeFileSync(path.join(outDir, "arachne-web.json"),
-    JSON.stringify({ stamp, roots: ROOTS, counts, anomalies, candidates }, null, 2));
+  writeSnapshot(path.join(outDir, "arachne-web.json"), currentSnapshot);
+  if (!FLAGS.has("--no-history")) {
+    const historyFile = path.join(historyDir, snapshotFileName(currentSnapshot));
+    writeSnapshot(historyFile, currentSnapshot);
+    console.log(`History:  ${path.relative(ROOT, historyFile)}`);
+  }
 
   // Sweep stale Arachne artifacts (old per-agent ego-webs, leftover offline
   // builds, renamed outputs) so the folder never accumulates cruft. Only touches
@@ -725,8 +1259,10 @@ if (offlineBuild) {
       "arachne-explorer.html", "arachne-web.json",
     ]);
     let cleaned = 0;
-    for (const f of fs.readdirSync(outDir))
-      if (f.startsWith("arachne-") && !current.has(f)) { fs.unlinkSync(path.join(outDir, f)); cleaned++; }
+    for (const f of fs.readdirSync(outDir)) {
+      const target = path.join(outDir, f);
+      if (f.startsWith("arachne-") && !current.has(f) && fs.statSync(target).isFile()) { fs.unlinkSync(target); cleaned++; }
+    }
     if (cleaned) console.log(`Cleaned ${cleaned} stale Arachne artifact(s) (use --keep to preserve).`);
   }
 }

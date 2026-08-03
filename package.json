@@ -1,7 +1,7 @@
 {
   "name": "arachne-web",
-  "version": "0.2.1",
-  "description": "Weave a codebase into a web and flag the threads that look wrong. Zero-dependency static analysis, no LLM.",
+  "version": "0.3.0",
+  "description": "Interactive architecture intelligence for data systems: deterministic maps, history, diffs, and CI regression gates.",
   "type": "module",
   "bin": { "arachne": "arachne.mjs", "arachne-web": "arachne.mjs" },
   "files": ["arachne.mjs", "README.md", "arachne.config.example.json"],
@@ -10,9 +10,13 @@
     "arachne": "node arachne.mjs",
     "check": "node arachne.mjs --check",
     "agent": "node arachne.mjs --agent",
-    "offline": "node arachne.mjs --offline"
+    "offline": "node arachne.mjs --offline",
+    "snapshot": "node arachne.mjs snapshot",
+    "diff": "node arachne.mjs diff",
+    "ci": "node arachne.mjs --ci",
+    "test": "node --test"
   },
-  "keywords": ["architecture", "static-analysis", "dependency-graph", "drizzle", "anomaly-detection", "no-llm"],
+  "keywords": ["architecture", "architecture-intelligence", "architecture-explorer", "static-analysis", "dependency-graph", "drizzle", "anomaly-detection", "ci", "no-llm"],
   "license": "MIT",
   "private": false
 }
